@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DeskConsole 編輯器</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="brand-mark" aria-hidden="true">DC</div>
+        <div class="brand-text">
+          <h1>DeskConsole 編輯器</h1>
+          <span class="brand-sub">本機管理介面 · 即時同步手機控制台</span>
+        </div>
+      </div>
+
+      <div class="topbar-status">
+        <div id="connectionBadge" class="status-pill status-idle" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="connectionText">連線狀態載入中…</span>
+        </div>
+        <div id="dirtyBadge" class="dirty-pill hidden" role="status" aria-live="polite">
+          <span class="dirty-dot" aria-hidden="true"></span>
+          <span>有未儲存變更</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="reloadBtn" type="button" class="btn btn-secondary">重新載入</button>
+        <button id="saveBtn" type="button" class="btn btn-primary">儲存並同步手機</button>
+      </div>
+    </header>
+
+    <!-- Feedback Banners (Warnings / Load Errors) -->
+    <section id="bannerArea" class="banner-area hidden" aria-live="polite"></section>
+
+    <!-- Theme Control Strip -->
+    <section class="theme-bar" aria-label="手機主題設定">
+      <div class="theme-bar-group">
+        <label for="themeStyleSelect" class="theme-label">手機介面風格</label>
+        <select id="themeStyleSelect" class="input select-input">
+          <option value="dark_glass">深色玻璃擬態 (dark_glass)</option>
+        </select>
+      </div>
+
+      <div class="theme-bar-group theme-accent-group">
+        <label for="themeAccentPicker" class="theme-label">主題強調色</label>
+        <div class="accent-controls">
+          <input id="themeAccentPicker" type="color" class="color-picker" value="#38BDF8" aria-label="選擇主題強調色" />
+          <input id="themeAccentHex" type="text" class="input hex-input" value="#38BDF8" maxlength="7" spellcheck="false" aria-label="主題強調色色碼" />
+          <div id="accentPresets" class="swatch-row" role="group" aria-label="預設強調色"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <!-- Left Panel: WYSIWYG 4x3 Mobile Preview -->
+      <section class="panel preview-panel" aria-label="手機畫面預覽">
+        <div class="panel-header">
+          <div>
+            <h2>手機預覽（4×3 橫放）</h2>
+            <p class="panel-hint">點擊格子編輯或新增；拖曳按鈕可調整順序</p>
+          </div>
+          <span id="slotCounter" class="counter-chip">0 / 12 格</span>
+        </div>
+
+        <div class="phone-stage">
+          <div id="phoneFrame" class="phone-frame theme-dark-glass">
+            <div class="phone-statusbar">
+              <div class="phone-status-left">
+                <span class="phone-live-dot" aria-hidden="true"></span>
+                <span>DeskConsole</span>
+              </div>
+              <div class="phone-status-right">
+                <span id="previewThemeTag" class="phone-theme-tag">Dark Glass</span>
+                <span>4×3</span>
+              </div>
+            </div>
+
+            <div id="buttonGrid" class="phone-grid" role="list" aria-label="快速啟動按鈕預覽格"></div>
+          </div>
+        </div>
+
+        <div class="preview-footer">
+          <span class="preview-note">僅限本機（localhost）編輯，儲存後自動備份設定並即時推播至已連線手機。</span>
+        </div>
+      </section>
+
+      <!-- Right Panel: Button Inspector / Editor -->
+      <section class="panel inspector-panel" aria-label="按鈕屬性編輯">
+        <div class="panel-header">
+          <div>
+            <h2 id="inspectorTitle">按鈕編輯</h2>
+            <p id="inspectorSubtitle" class="panel-hint">選擇左側按鈕進行設定</p>
+          </div>
+          <div id="inspectorQuickActions" class="inspector-quick-actions hidden">
+            <button id="movePrevBtn" type="button" class="btn btn-ghost btn-sm" title="往前移一格">← 前移</button>
+            <button id="moveNextBtn" type="button" class="btn btn-ghost btn-sm" title="往後移一格">後移 →</button>
+          </div>
+        </div>
+
+        <!-- Empty Inspector State -->
+        <div id="inspectorEmpty" class="inspector-empty">
+          <div class="empty-glyph" aria-hidden="true">✨</div>
+          <h3>尚未選取按鈕</h3>
+          <p>點擊左側預覽中的任一按鈕以修改名稱、圖示、顏色與動作，或點擊空格「＋ 新增按鈕」建立新的快捷按鈕。</p>
+          <button id="emptyAddBtn" type="button" class="btn btn-primary">＋ 新增按鈕</button>
+        </div>
+
+        <!-- Active Inspector Form -->
+        <form id="inspectorForm" class="inspector-form hidden" novalidate>
+          <div class="form-row two-col">
+            <div class="field">
+              <label for="btnIdInput">按鈕 ID <span class="req">*</span></label>
+              <input id="btnIdInput" type="text" class="input" placeholder="例如：browser" autocomplete="off" spellcheck="false" />
+              <small id="btnIdError" class="field-error hidden"></small>
+              <small class="field-help">唯一識別碼，手機端只傳送此 ID</small>
+            </div>
+
+            <div class="field">
+              <label for="btnLabelInput">顯示名稱 <span class="req">*</span></label>
+              <input id="btnLabelInput" type="text" class="input" placeholder="例如：瀏覽器" autocomplete="off" />
+              <small id="btnLabelError" class="field-error hidden"></small>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-header-inline">
+              <label for="btnIconInput">圖示（Emoji 或文字）</label>
+              <button id="toggleEmojiBtn" type="button" class="btn-link">收合常用 Emoji</button>
+            </div>
+            <div class="icon-input-row">
+              <div id="iconPreviewBox" class="icon-preview-box" aria-hidden="true">🌐</div>
+              <input id="btnIconInput" type="text" class="input" placeholder="輸入或從下方點選 Emoji" maxlength="16" />
+            </div>
+            <div id="emojiPicker" class="emoji-picker" role="listbox" aria-label="常用 Emoji 選擇器"></div>
+          </div>
+
+          <div class="field">
+            <label for="btnColorPicker">按鈕底色</label>
+            <div class="color-controls">
+              <input id="btnColorPicker" type="color" class="color-picker" value="#2563EB" aria-label="按鈕底色選擇器" />
+              <input id="btnColorHex" type="text" class="input hex-input" value="#2563EB" maxlength="7" spellcheck="false" aria-label="按鈕底色色碼" />
+              <div id="buttonColorPresets" class="swatch-row" role="group" aria-label="精選按鈕底色"></div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>動作類型 <span class="req">*</span></label>
+            <div id="actionTypeGroup" class="segmented-control" role="radiogroup" aria-label="動作類型">
+              <button type="button" class="seg-btn" data-type="launch" role="radio" aria-checked="false">🚀 啟動程式</button>
+              <button type="button" class="seg-btn" data-type="url" role="radio" aria-checked="false">🌐 開啟網頁</button>
+              <button type="button" class="seg-btn" data-type="folder" role="radio" aria-checked="false">📁 開啟資料夾</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label id="targetLabel" for="btnTargetInput">目標路徑或網址 <span class="req">*</span></label>
+            <div class="target-input-row">
+              <input id="btnTargetInput" type="text" class="input" placeholder="輸入路徑或網址" autocomplete="off" spellcheck="false" />
+              <button id="browseBtn" type="button" class="btn btn-secondary">瀏覽本機…</button>
+            </div>
+            <small id="btnTargetError" class="field-error hidden"></small>
+            <small id="targetHelpText" class="field-help">可直接貼上本機完整路徑，或點擊「瀏覽本機…」挑選。</small>
+          </div>
+
+          <div id="launchArgsField" class="field hidden">
+            <label for="btnArgsInput">命令列參數（選填，僅 launch 適用）</label>
+            <textarea id="btnArgsInput" class="input textarea-input" rows="3" placeholder="每行輸入一個參數，例如：&#10;--new-window&#10;--incognito" spellcheck="false"></textarea>
+            <small class="field-help">每行一個參數，將轉為字串陣列（string[]）安全傳遞，不經過 shell 解析。</small>
+          </div>
+
+          <div class="inspector-footer">
+            <button id="deleteBtn" type="button" class="btn btn-danger-outline">刪除此按鈕</button>
+            <span class="shortcut-hint">提示：可按 Ctrl+S 快速儲存並同步</span>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <!-- Local File / Folder Browser Modal -->
+  <div id="browseModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="browseModalTitle">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h3 id="browseModalTitle">瀏覽本機檔案</h3>
+          <p id="browseModalHint" class="modal-subtitle">從本機電腦挑選目標路徑</p>
+        </div>
+        <button id="browseCloseBtn" type="button" class="icon-close-btn" aria-label="關閉視窗">✕</button>
+      </div>
+
+      <div class="modal-nav">
+        <button id="browseRootBtn" type="button" class="btn btn-secondary btn-sm">磁碟清單</button>
+        <button id="browseUpBtn" type="button" class="btn btn-secondary btn-sm">↑ 上一層</button>
+        <form id="browsePathForm" class="browse-path-form">
+          <input id="browsePathInput" type="text" class="input" placeholder="輸入資料夾路徑後按 Enter" spellcheck="false" />
+          <button type="submit" class="btn btn-secondary btn-sm">前往</button>
+        </form>
+      </div>
+
+      <div class="modal-filter-row">
+        <input id="browseFilterInput" type="text" class="input" placeholder="篩選目前目錄中的檔案或資料夾…" autocomplete="off" />
+        <span id="browseCountText" class="browse-count"></span>
+      </div>
+
+      <div id="browseErrorBanner" class="modal-error hidden" role="alert">
+        <span id="browseErrorText"></span>
+        <button id="browseRecoverRootBtn" type="button" class="btn btn-secondary btn-sm">回到磁碟清單</button>
+      </div>
+
+      <div id="browseList" class="browse-list" role="listbox" aria-label="本機目錄項目"></div>
+
+      <div class="modal-footer">
+        <div class="browse-selected-wrap">
+          <span class="browse-selected-label">目前選擇：</span>
+          <code id="browseSelectedPreview" class="browse-selected-path">尚未選擇</code>
+        </div>
+        <div class="modal-footer-actions">
+          <button id="browseCancelBtn" type="button" class="btn btn-secondary">取消</button>
+          <button id="browseConfirmBtn" type="button" class="btn btn-primary" disabled>選擇此項目</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

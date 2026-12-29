@@ -1,0 +1,25 @@
+name: desk_console
+description: A LAN desktop console Flutter app for quick-launching whitelisted PC actions.
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: '>=3.2.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_secure_storage: ^9.2.2
+  material_ui: ^1.1.0
+  shared_preferences: ^2.3.2
+  uuid: ^4.5.1
+  wakelock_plus: ^1.2.8
+  web_socket_channel: ^3.0.1
+
+dev_dependencies:
+  flutter_lints: ^4.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true

@@ -1,0 +1,48 @@
+# Local secrets, runtime configuration & backups (CRITICAL: never commit tokens or personal paths)
+config.yaml
+pc-agent/config.yaml
+config.*.yaml
+!config.example.yaml
+!pc-agent/config.example.yaml
+pc-agent/backups/
+*.bak
+
+# Python artifacts
+.venv/
+venv/
+pc-agent/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Flutter / Dart / Android build artifacts
+app/.dart_tool/
+app/.packages
+app/build/
+app/.flutter-plugins*
+app/android/local.properties
+app/android/.gradle/
+app/android/.kotlin/
+app/android/app/debug/
+app/android/app/profile/
+app/android/app/release/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Log files
+*.log
+logs/
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Internal planning & multi-agent kickoff docs (kept locally, excluded from public repo)
+y27-desktop-console-spec.md
+desk-console-orca-bot-kickoff.md
+desk-console-orca-m1.5-kickoff.md

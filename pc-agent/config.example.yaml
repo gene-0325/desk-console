@@ -1,0 +1,32 @@
+﻿server:
+  host: "0.0.0.0"
+  port: 8765
+  token: "REPLACE_ON_FIRST_RUN"
+
+theme:
+  style: "dark_glass"
+  accent: "#38BDF8"
+
+buttons:
+  - id: browser
+    label: "瀏覽器"
+    icon: "🌐"
+    color: "#2563EB"
+    action:
+      type: url
+      target: "https://example.com"
+  - id: notepad
+    label: "記事本"
+    icon: "📝"
+    color: "#7C3AED"
+    action:
+      type: launch
+      target: "notepad.exe"
+      args: []
+  - id: documents
+    label: "文件資料夾"
+    icon: "📁"
+    color: "#16A34A"
+    action:
+      type: folder
+      target: "."
