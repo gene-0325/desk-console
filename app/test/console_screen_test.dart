@@ -1,13 +1,18 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:desk_console/app.dart';
 import 'package:desk_console/models/connection_config.dart';
 import 'package:desk_console/models/protocol_messages.dart';
+import 'package:desk_console/services/device_control_service.dart';
 import 'package:desk_console/services/ws_client.dart';
 import 'package:desk_console/ui/screens/console_screen.dart';
+import 'package:desk_console/ui/screens/metrics_page.dart';
 import 'package:desk_console/ui/screens/settings_screen.dart';
 import 'package:desk_console/ui/widgets/action_button_tile.dart';
+import 'package:desk_console/ui/widgets/ai_sessions_card.dart';
 import 'package:desk_console/ui/widgets/glass_surface.dart';
+import 'package:desk_console/ui/widgets/sparkline_chart.dart';
 
 import 'test_helpers.dart';
 
@@ -383,6 +388,377 @@ void main() {
           'request_id': 'req-1',
           'action_id': 'vscode',
         });
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'supports 3-page swipe and bottom indicator tap, renders M2 metrics (with & without GPU) and M3 clock/battery',
+        (WidgetTester tester) async {
+      _setLandscapeViewport(tester);
+
+      late FakeWebSocketChannel channel;
+      final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+      final mockDeviceControl = DeviceControlService(
+        enableWakelock: () async {},
+        disableWakelock: () async {},
+        onSetNightDim: (_) async {},
+        batteryStatusProvider: () async => const BatteryStatus(
+          level: 78,
+          isCharging: true,
+          state: BatteryChargingState.charging,
+        ),
+      );
+
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        deviceControlService: mockDeviceControl,
+        channelFactory: (Uri _) {
+          channel = FakeWebSocketChannel();
+          return channel;
+        },
+      );
+
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.dark(useMaterial3: true),
+            home: ConsoleScreen(
+              controller: controller,
+              deviceControlService: mockDeviceControl,
+              clockNow: () => DateTime(2026, 12, 30, 14, 35, 9),
+            ),
+          ),
+        );
+
+        await controller.initialize();
+        await tester.pump();
+
+        channel.serverSend(<String, Object?>{
+          'type': 'welcome',
+          'ok': true,
+          'server_version': '0.4.0',
+          'protocol_version': '0.4',
+          'buttons': sampleButtons,
+        });
+        await tester.pump();
+
+        // Page 0: Quick Launch.
+        expect(find.text('快速啟動'), findsOneWidget);
+        expect(find.byType(ActionButtonTile), findsNWidgets(3));
+
+        // Swipe left to Page 1: Metrics Page (before first metrics arrives).
+        // Use bounded pumps because the waiting state renders a spinner.
+        await tester.fling(
+          find.byKey(const Key('console_page_view')),
+          const Offset(-800, 0),
+          1200,
+        );
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(find.text('數據監測'), findsOneWidget);
+        expect(find.byKey(const Key('metrics_waiting_panel')), findsOneWidget);
+
+        // Send metrics WITHOUT GPU -> GPU card must be completely hidden.
+        channel.serverSend(<String, Object?>{
+          'type': 'metrics',
+          'timestamp': 1735536000000,
+          'cpu_percent': 24.5,
+          'memory_percent': 58.2,
+          'memory_used_bytes': 9998696448,
+          'memory_total_bytes': 17179869184,
+          'net_upload_bps': 125000,
+          'net_download_bps': 1480000,
+          'uptime_seconds': 102135,
+        });
+        await tester.pump();
+
+        expect(find.byKey(const Key('metrics_cpu_card')), findsOneWidget);
+        expect(find.text('24.5%'), findsOneWidget);
+        expect(find.text('58.2%'), findsOneWidget);
+        expect(find.text('9.3 / 16.0 GB'), findsOneWidget);
+        expect(find.text('1天 04:22:15'), findsOneWidget);
+        expect(find.text('1.41 MB/s'), findsOneWidget);
+        expect(find.text('122.1 KB/s'), findsOneWidget);
+        expect(find.byType(SparklineChart), findsNWidgets(2));
+        expect(find.byKey(const Key('metrics_gpu_card')), findsNothing);
+        expect(find.byType(BackdropFilter), findsNothing);
+
+        // Send metrics WITH GPU -> GPU card renders name, %, VRAM, and °C.
+        channel.serverSend(<String, Object?>{
+          'type': 'metrics',
+          'timestamp': 1735536001000,
+          'cpu_percent': 31.0,
+          'memory_percent': 60.0,
+          'memory_used_bytes': 10307921510,
+          'memory_total_bytes': 17179869184,
+          'net_upload_bps': 256000,
+          'net_download_bps': 2097152,
+          'uptime_seconds': 102136,
+          'gpu': <String, Object?>{
+            'name': 'NVIDIA RTX 4070',
+            'utilization_percent': 42.5,
+            'vram_used_bytes': 3221225472,
+            'vram_total_bytes': 8589934592,
+            'temperature_c': 54.0,
+          },
+        });
+        await tester.pump();
+
+        expect(find.byKey(const Key('metrics_gpu_card')), findsOneWidget);
+        expect(find.text('NVIDIA RTX 4070'), findsOneWidget);
+        expect(find.text('42.5%'), findsOneWidget);
+        expect(find.text('3.0 / 8.0 GB'), findsOneWidget);
+        expect(find.text('54°C'), findsOneWidget);
+        expect(find.byType(BackdropFilter), findsNothing);
+
+        // Swipe left to Page 2: Clock & Status Page.
+        // Use bounded pumps because ClockStatusPage runs a 1s periodic clock timer.
+        await tester.fling(
+          find.byKey(const Key('console_page_view')),
+          const Offset(-800, 0),
+          1200,
+        );
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+
+        expect(find.text('時鐘與狀態'), findsOneWidget);
+        expect(find.text('14:35'), findsOneWidget);
+        expect(find.text(':09'), findsOneWidget);
+        expect(find.text('2026年12月30日 星期三'), findsOneWidget);
+        expect(find.byKey(const Key('clock_pc_status_card')), findsOneWidget);
+        expect(find.text('78%'), findsOneWidget);
+        expect(find.text('充電中 ⚡'), findsOneWidget);
+        expect(find.byType(BackdropFilter), findsNothing);
+
+        // Tap bottom indicator 0 -> jumps back to Page 0 (Quick Launch).
+        await tester.tap(find.byKey(const Key('page_indicator_0')));
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(find.text('快速啟動'), findsOneWidget);
+        expect(find.byType(ActionButtonTile), findsNWidgets(3));
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'Night Dim mode toggles from Settings, persists, invokes DeviceControlService, and activates top-level overlay',
+        (WidgetTester tester) async {
+      _setLandscapeViewport(tester);
+
+      final nightDimCalls = <bool>[];
+      final storage = InMemorySettingsStorage();
+      final mockDeviceControl = DeviceControlService(
+        enableWakelock: () async {},
+        disableWakelock: () async {},
+        onSetNightDim: (bool enabled) async {
+          nightDimCalls.add(enabled);
+        },
+      );
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        deviceControlService: mockDeviceControl,
+        channelFactory: (Uri _) => FakeWebSocketChannel(),
+      );
+
+      try {
+        await tester.pumpWidget(
+          DeskConsoleApp(
+            controller: controller,
+            deviceControlService: mockDeviceControl,
+            autoInitialize: false,
+          ),
+        );
+        await tester.pump();
+
+        // Initially off -> overlay opacity 0.0 and no moon badge.
+        AnimatedOpacity dimOverlay() => tester.widget<AnimatedOpacity>(
+              find.byKey(const Key('night_dim_overlay')),
+            );
+        expect(dimOverlay().opacity, 0.0);
+        expect(find.byKey(const Key('night_dim_status_badge')), findsNothing);
+
+        // Open Settings and enable Night Dim switch.
+        await tester.tap(find.byKey(const Key('open_settings_button')));
+        await tester.pumpAndSettle();
+        expect(find.text('常亮全亮'), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('settings_night_dim_switch')));
+        await tester.pumpAndSettle();
+
+        expect(find.text('夜間調暗（護眼省電）'), findsOneWidget);
+        expect(controller.nightDimEnabled, isTrue);
+        expect(storage.nightDimEnabled, isTrue);
+        expect(nightDimCalls, contains(true));
+        expect(dimOverlay().opacity, DeskConsoleApp.nightDimOverlayOpacity);
+
+        // Return to ConsoleScreen -> moon badge visible & overlay still active.
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('night_dim_status_badge')), findsOneWidget);
+        expect(dimOverlay().opacity, DeskConsoleApp.nightDimOverlayOpacity);
+        expect(find.byType(BackdropFilter), findsNothing);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'MetricsPage hides AI Sessions when empty and renders read-only strip alongside GPU card at compact 800x450 without overflow',
+        (WidgetTester tester) async {
+      // Test tight compact landscape viewport to guarantee zero RenderFlex overflow.
+      tester.view.physicalSize = const Size(800, 450);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      late FakeWebSocketChannel channel;
+      final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        channelFactory: (Uri _) {
+          channel = FakeWebSocketChannel();
+          return channel;
+        },
+      );
+      final fixedNow = DateTime.utc(2026, 12, 30, 6, 18, 0);
+
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.dark(useMaterial3: true),
+            home: Scaffold(
+              body: Padding(
+                padding: const EdgeInsets.all(10),
+                child: AnimatedBuilder(
+                  animation: controller,
+                  builder: (BuildContext _, Widget? __) => MetricsPage(
+                    controller: controller,
+                    accentColor: DarkGlassPalette.defaultAccent,
+                    nowProvider: () => fixedNow,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await controller.initialize();
+        await tester.pump();
+        channel.serverSend(<String, Object?>{
+          'type': 'welcome',
+          'ok': true,
+          'server_version': '0.4.0',
+          'protocol_version': '0.4',
+          'buttons': sampleButtons,
+        });
+        channel.serverSend(<String, Object?>{
+          'type': 'metrics',
+          'timestamp': 1735539480000,
+          'cpu_percent': 35.0,
+          'memory_percent': 62.5,
+          'memory_used_bytes': 10737418240,
+          'memory_total_bytes': 17179869184,
+          'net_upload_bps': 150000,
+          'net_download_bps': 1250000,
+          'uptime_seconds': 9000,
+          'gpu': <String, Object?>{
+            'name': 'NVIDIA GeForce RTX 4060',
+            'utilization_percent': 28.0,
+            'vram_used_bytes': 2147483648,
+            'vram_total_bytes': 8589934592,
+            'temperature_c': 49.0,
+          },
+        });
+        await tester.pump();
+
+        // Empty aiSessions -> AI Sessions card completely hidden.
+        expect(find.byKey(const Key('metrics_gpu_card')), findsOneWidget);
+        expect(find.byKey(const Key('ai_sessions_card')), findsNothing);
+        expect(find.byType(AiSessionsCard), findsNothing);
+
+        // Deliver ai_sessions with mix of with-quota and without-quota sessions.
+        channel.serverSend(<String, Object?>{
+          'type': 'ai_sessions',
+          'timestamp': 1735539481000,
+          'sessions': <Map<String, Object?>>[
+            <String, Object?>{
+              'agent': 'antigravity',
+              'workspace': 'phone-desktop-control',
+              'state': 'working',
+              'last_activity_at': '2026-12-30T06:17:45Z',
+              'source': 'orca',
+            },
+            <String, Object?>{
+              'agent': 'codex',
+              'workspace': 'desk-console',
+              'state': 'waiting',
+              'last_activity_at': '2026-12-30T06:15:00Z',
+              'source': 'orca',
+              'quota': <String, Object?>{
+                'used_percent': 14.0,
+                'window_minutes': 43200,
+                'resets_at': 1738131300,
+              },
+            },
+            <String, Object?>{
+              'agent': 'claude',
+              'workspace': 'notes',
+              'state': 'idle',
+              'last_activity_at': '2026-12-30T04:10:00Z',
+              'source': 'claude_local',
+            },
+          ],
+          'note':
+              'Read-only local state; quota shown where locally cached (may lag until next turn).',
+        });
+        await tester.pump();
+
+        // Both GPU card AND AI Sessions strip visible simultaneously with zero overflow.
+        expect(find.byKey(const Key('metrics_gpu_card')), findsOneWidget);
+        expect(find.byKey(const Key('ai_sessions_card')), findsOneWidget);
+        expect(find.text('Antigravity'), findsOneWidget);
+        expect(find.text('執行中'), findsOneWidget);
+        expect(find.text('剛剛'), findsOneWidget);
+        expect(find.text('Codex'), findsOneWidget);
+        expect(find.text('等待中'), findsOneWidget);
+        expect(find.text('3分鐘前'), findsOneWidget);
+        expect(find.text('額度 14%'), findsOneWidget);
+        expect(find.byKey(const Key('ai_session_quota_0')), findsNothing);
+        expect(find.byKey(const Key('ai_session_quota_1')), findsOneWidget);
+        expect(find.byKey(const Key('ai_session_quota_2')), findsNothing);
+
+        // Strictly read-only: zero Allow/Deny or button widgets inside AiSessionsCard.
+        final aiCardFinder = find.byKey(const Key('ai_sessions_card'));
+        expect(
+          find.descendant(of: aiCardFinder, matching: find.textContaining('Allow')),
+          findsNothing,
+        );
+        expect(
+          find.descendant(of: aiCardFinder, matching: find.textContaining('Deny')),
+          findsNothing,
+        );
+        expect(
+          find.descendant(of: aiCardFinder, matching: find.byType(ElevatedButton)),
+          findsNothing,
+        );
+        expect(
+          find.descendant(of: aiCardFinder, matching: find.byType(FilledButton)),
+          findsNothing,
+        );
+        expect(
+          find.descendant(of: aiCardFinder, matching: find.byType(IconButton)),
+          findsNothing,
+        );
+        expect(find.byType(BackdropFilter), findsNothing);
       } finally {
         await tester.pumpWidget(const SizedBox.shrink());
         controller.dispose();

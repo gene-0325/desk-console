@@ -1,4 +1,9 @@
-﻿from pathlib import Path
+﻿import json
+import os
+import subprocess
+import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -6,6 +11,15 @@ from fastapi.testclient import TestClient
 
 from actions import ActionExecutor
 from agent import DEFAULT_THEME, create_app, load_config
+from ai_sessions import (
+    NOTE_NO_QUOTA,
+    NOTE_WITH_QUOTA,
+    AiSessionCollector,
+    ClaudeLocalProvider,
+    CodexLocalProvider,
+    OrcaCliProvider,
+)
+from metrics import MetricsCollector
 
 
 class FakePlatform:
@@ -105,7 +119,7 @@ def test_valid_hello_sends_welcome_v03_and_action_result():
         )
         welcome = websocket.receive_json()
         assert welcome["type"] == "welcome"
-        assert welcome["protocol_version"] == "0.3"
+        assert welcome["protocol_version"] == "0.4"
         assert welcome["theme"] == DEFAULT_THEME
         assert welcome["buttons"] == [
             {"id": "editor", "label": "Editor", "icon": "📝", "color": "#123456"},
@@ -526,3 +540,651 @@ def test_api_browse_returns_lnk_and_url_entries_in_file_and_all_modes(tmp_path):
         assert entries["tool.exe"]["ext"] == ".exe"
         assert "Games" in entries
         assert entries["Games"]["is_dir"] is True
+
+
+class FakePsutil:
+    def __init__(
+        self,
+        *,
+        cpu_values=None,
+        memory=(58.24, 9_998_696_448, 17_179_869_184),
+        net_samples=None,
+        boot_time=1_735_453_180.0,
+    ):
+        self.cpu_calls = 0
+        self._cpu_values = list(cpu_values if cpu_values is not None else [0.0, 24.54, 31.26, 12.0, 15.0])
+        self._memory = memory
+        self._net_samples = list(
+            net_samples
+            if net_samples is not None
+            else [
+                (1_000_000, 2_000_000),
+                (1_250_000, 4_960_000),
+                (100_000, 200_000),
+                (150_000, 300_000),
+            ]
+        )
+        self._net_index = 0
+        self._boot_time = boot_time
+
+    def cpu_percent(self, interval=None):
+        idx = min(self.cpu_calls, len(self._cpu_values) - 1)
+        self.cpu_calls += 1
+        return self._cpu_values[idx]
+
+    def virtual_memory(self):
+        percent, used, total = self._memory
+        return SimpleNamespace(percent=percent, used=used, total=total)
+
+    def net_io_counters(self):
+        idx = min(self._net_index, len(self._net_samples) - 1)
+        self._net_index += 1
+        sent, recv = self._net_samples[idx]
+        return SimpleNamespace(bytes_sent=sent, bytes_recv=recv)
+
+    def boot_time(self):
+        return self._boot_time
+
+
+def test_metrics_collector_core_fields_and_net_rate_delta_math():
+    fake_psutil = FakePsutil(
+        cpu_values=[0.0, 24.54, 31.26, 12.0, 15.0],
+        memory=(58.24, 9_998_696_448, 17_179_869_184),
+        net_samples=[
+            (1_000_000, 2_000_000),
+            (1_250_000, 4_960_000),  # +250_000 sent, +2_960_000 recv over 2.0s => 125_000 / 1_480_000
+            (100_000, 200_000),  # counter reset/wrap => clamped to 0
+            (150_000, 300_000),  # dt == 0.0 => clamped to 0
+        ],
+        boot_time=1_735_453_180.0,
+    )
+    wall_times = iter([1_735_539_600.0, 1_735_539_602.0, 1_735_539_603.0, 1_735_539_603.0])
+    mono_times = iter([100.0, 102.0, 103.0, 103.0])
+
+    def no_nvidia(_cmd):
+        raise FileNotFoundError("nvidia-smi not found")
+
+    collector = MetricsCollector(
+        psutil_module=fake_psutil,
+        time_fn=lambda: next(wall_times),
+        monotonic_fn=lambda: next(mono_times),
+        nvidia_smi_runner=no_nvidia,
+    )
+    # cpu_percent primed once on init
+    assert fake_psutil.cpu_calls == 1
+
+    first = collector.collect()
+    assert first == {
+        "type": "metrics",
+        "timestamp": 1_735_539_600_000,
+        "cpu_percent": 24.5,
+        "memory_percent": 58.2,
+        "memory_used_bytes": 9_998_696_448,
+        "memory_total_bytes": 17_179_869_184,
+        "net_upload_bps": 0,
+        "net_download_bps": 0,
+        "uptime_seconds": 86_420,
+    }
+    assert "gpu" not in first
+    assert "temperatures" not in first
+
+    second = collector.collect()
+    assert second["timestamp"] == 1_735_539_602_000
+    assert second["cpu_percent"] == 31.3
+    assert second["net_upload_bps"] == 125_000
+    assert second["net_download_bps"] == 1_480_000
+    assert second["uptime_seconds"] == 86_422
+
+    # Counter wrap clamps cleanly to 0
+    third = collector.collect()
+    assert third["net_upload_bps"] == 0
+    assert third["net_download_bps"] == 0
+
+    # Zero elapsed monotonic time clamps cleanly to 0
+    fourth = collector.collect()
+    assert fourth["net_upload_bps"] == 0
+    assert fourth["net_download_bps"] == 0
+
+
+def test_metrics_collector_nvidia_smi_success_parsing():
+    fake_psutil = FakePsutil(cpu_values=[0.0, 10.0])
+    seen_cmds = []
+
+    def fake_runner(cmd):
+        seen_cmds.append(cmd)
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout=(
+                "NVIDIA GeForce RTX 4060, 18, 2048, 8192, 46\n"
+                "NVIDIA GeForce RTX 4090, 99, 10000, 24576, 70\n"
+            ),
+            stderr="",
+        )
+
+    collector = MetricsCollector(
+        psutil_module=fake_psutil,
+        time_fn=lambda: 1_735_539_600.0,
+        monotonic_fn=lambda: 50.0,
+        nvidia_smi_runner=fake_runner,
+    )
+    sample = collector.collect()
+
+    assert len(seen_cmds) == 1
+    assert seen_cmds[0][0] == "nvidia-smi"
+    assert sample["gpu"] == {
+        "name": "NVIDIA GeForce RTX 4060",
+        "utilization_percent": 18.0,
+        "vram_used_bytes": 2048 * 1024 * 1024,
+        "vram_total_bytes": 8192 * 1024 * 1024,
+        "temperature_c": 46.0,
+    }
+    assert sample["temperatures"] == {"gpu_c": 46.0}
+    assert "cpu_c" not in sample["temperatures"]
+
+
+def test_metrics_collector_nvidia_smi_failures_omit_gpu_and_cache_missing_binary():
+    # 1. FileNotFoundError is cached so subsequent collect() calls do not respawn nvidia-smi
+    missing_calls = 0
+
+    def missing_runner(_cmd):
+        nonlocal missing_calls
+        missing_calls += 1
+        raise FileNotFoundError("nvidia-smi")
+
+    c_missing = MetricsCollector(
+        psutil_module=FakePsutil(),
+        time_fn=lambda: 1_735_539_600.0,
+        monotonic_fn=lambda: 10.0,
+        nvidia_smi_runner=missing_runner,
+    )
+    s1 = c_missing.collect()
+    s2 = c_missing.collect()
+    assert "gpu" not in s1 and "temperatures" not in s1
+    assert "gpu" not in s2 and "temperatures" not in s2
+    assert missing_calls == 1
+
+    # 2. Non-zero exit code
+    c_nonzero = MetricsCollector(
+        psutil_module=FakePsutil(),
+        time_fn=lambda: 1_735_539_600.0,
+        monotonic_fn=lambda: 10.0,
+        nvidia_smi_runner=lambda cmd: subprocess.CompletedProcess(cmd, 9, "", "NVIDIA-SMI has failed"),
+    )
+    s_nonzero = c_nonzero.collect()
+    assert "gpu" not in s_nonzero and "temperatures" not in s_nonzero
+
+    # 3. TimeoutExpired
+    def timeout_runner(cmd):
+        raise subprocess.TimeoutExpired(cmd, timeout=2)
+
+    c_timeout = MetricsCollector(
+        psutil_module=FakePsutil(),
+        time_fn=lambda: 1_735_539_600.0,
+        monotonic_fn=lambda: 10.0,
+        nvidia_smi_runner=timeout_runner,
+    )
+    s_timeout = c_timeout.collect()
+    assert "gpu" not in s_timeout and "temperatures" not in s_timeout
+
+    # 4. Malformed CSV / [N/A] / empty output
+    for bad_stdout in [
+        "",
+        "only,three,columns\n",
+        "NVIDIA RTX 4060, [N/A], 1024, 8192, 42\n",
+        "NVIDIA RTX 4060, 12, -5, 8192, 42\n",
+        "NVIDIA RTX 4060, 12, 100, 0, 42\n",
+    ]:
+        c_bad = MetricsCollector(
+            psutil_module=FakePsutil(),
+            time_fn=lambda: 1_735_539_600.0,
+            monotonic_fn=lambda: 10.0,
+            nvidia_smi_runner=lambda cmd, out=bad_stdout: subprocess.CompletedProcess(cmd, 0, out, ""),
+        )
+        s_bad = c_bad.collect()
+        assert "gpu" not in s_bad and "temperatures" not in s_bad
+
+
+def test_websocket_live_metrics_broadcast_authenticated_only():
+    class MockCollector:
+        def __init__(self):
+            self.calls = 0
+
+        def collect(self):
+            self.calls += 1
+            return {
+                "type": "metrics",
+                "timestamp": 1_735_539_600_000 + self.calls * 1000,
+                "cpu_percent": 24.5,
+                "memory_percent": 58.2,
+                "memory_used_bytes": 9_998_696_448,
+                "memory_total_bytes": 17_179_869_184,
+                "net_upload_bps": 125_000,
+                "net_download_bps": 1_480_000,
+                "uptime_seconds": 86_420,
+                "gpu": {
+                    "name": "NVIDIA GeForce RTX 4060",
+                    "utilization_percent": 18.0,
+                    "vram_used_bytes": 2_147_483_648,
+                    "vram_total_bytes": 8_589_934_592,
+                    "temperature_c": 46.0,
+                },
+                "temperatures": {"gpu_c": 46.0},
+            }
+
+    mock_collector = MockCollector()
+    app = create_app(sample_config(), metrics_collector=mock_collector, metrics_interval=0.05)
+
+    with TestClient(app) as client:
+        # When no authenticated clients are connected, collector should stay idle.
+        time.sleep(0.12)
+        assert mock_collector.calls == 0
+
+        # Unauthenticated client must not trigger collection or receive metrics.
+        with client.websocket_connect("/ws") as ws_unauth_alone:
+            time.sleep(0.12)
+            assert mock_collector.calls == 0
+            ws_unauth_alone.send_json({"type": "hello", "token": "wrong"})
+            with pytest.raises(Exception) as exc_info:
+                ws_unauth_alone.receive_json()
+            assert getattr(exc_info.value, "code", None) == 4001
+
+        # Authenticated client automatically receives metrics while concurrent unauthenticated client does not.
+        with client.websocket_connect("/ws") as ws_auth:
+            ws_auth.send_json({"type": "hello", "token": "test-secret", "protocol_version": "0.2"})
+            welcome = ws_auth.receive_json()
+            assert welcome["type"] == "welcome"
+            assert welcome["protocol_version"] == "0.4"
+
+            with client.websocket_connect("/ws") as ws_unauth:
+                metrics_msg = ws_auth.receive_json()
+                assert metrics_msg["type"] == "metrics"
+                assert metrics_msg["cpu_percent"] == 24.5
+                assert metrics_msg["memory_percent"] == 58.2
+                assert metrics_msg["memory_used_bytes"] == 9_998_696_448
+                assert metrics_msg["memory_total_bytes"] == 17_179_869_184
+                assert metrics_msg["net_upload_bps"] == 125_000
+                assert metrics_msg["net_download_bps"] == 1_480_000
+                assert metrics_msg["uptime_seconds"] == 86_420
+                assert metrics_msg["gpu"]["name"] == "NVIDIA GeForce RTX 4060"
+                assert metrics_msg["temperatures"] == {"gpu_c": 46.0}
+                assert mock_collector.calls >= 1
+
+                # Unauthenticated peer received no metrics frame before auth failure closes it with 4001.
+                ws_unauth.send_json({"type": "hello", "token": "wrong"})
+                with pytest.raises(Exception) as exc_info2:
+                    ws_unauth.receive_json()
+                assert getattr(exc_info2.value, "code", None) == 4001
+
+
+def test_orca_cli_provider_state_mapping_sorting_and_strict_sanitization():
+    now_sec = 1_735_539_600.0  # 2024-12-30T06:20:00Z
+    orca_output = {
+        "ok": True,
+        "result": {
+            "agents": [
+                {
+                    "orcaSessionId": "sess-1",
+                    "agent": "Antigravity",
+                    "state": "working",
+                    "workspace": "C:\\Users\\SecretUser\\Documents\\proj-alpha",
+                    "worktreeId": "id::C:\\Users\\SecretUser\\Documents\\proj-alpha",
+                    "title": "Top Secret Prompt Title",
+                    "prompt": "Here is my secret API key sk-12345",
+                    "lastAssistantMessage": "Do not leak this reply",
+                    "preview": "Secret preview text",
+                    "comment": "Private comment",
+                    "path": "C:\\Users\\SecretUser\\secret.txt",
+                    "toolInput": {"cmd": "secret"},
+                    "csrfToken": "csrf-secret",
+                    "updatedAt": int((now_sec - 30) * 1000),
+                },
+                {
+                    "agent": "codex",
+                    "state": "blocked",
+                    "workspace": "/home/secret/my-codex-app",
+                    "updatedAt": int((now_sec - 120) * 1000),
+                },
+                {
+                    "agent": "claude",
+                    "state": "waiting",
+                    "workspace": "C:\\",
+                    "updatedAt": int((now_sec - 60) * 1000),
+                },
+                {
+                    "agent": "antigravity",
+                    "state": "done",
+                    "workspace": "main",
+                    "repo": "recent-repo",
+                    "updatedAt": int((now_sec - 3600) * 1000),
+                },
+                {
+                    "agent": "antigravity",
+                    "state": "done",
+                    "workspace": "stale-old-repo",
+                    "updatedAt": int((now_sec - 90_000) * 1000),  # > 24h old -> filtered out
+                },
+            ]
+        },
+    }
+
+    provider = OrcaCliProvider(
+        which_fn=lambda name: "C:\\Program Files\\orca\\orca.exe" if name == "orca" else None,
+        runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, json.dumps(orca_output), ""),
+        time_fn=lambda: now_sec,
+    )
+    sessions = provider.collect()
+    assert len(sessions) == 4
+
+    # Sorted by working -> waiting (newest first) -> idle
+    assert [s["state"] for s in sessions] == ["working", "waiting", "waiting", "idle"]
+    assert sessions[0] == {
+        "agent": "antigravity",
+        "workspace": "proj-alpha",
+        "state": "working",
+        "source": "orca",
+        "last_activity_at": "2024-12-30T06:19:30Z",
+    }
+    assert sessions[1]["agent"] == "claude"
+    assert sessions[1]["workspace"] == "workspace"  # C:\ drive-only rejected cleanly
+    assert sessions[2]["agent"] == "codex"
+    assert sessions[2]["workspace"] == "my-codex-app"
+    assert sessions[3]["workspace"] == "recent-repo"
+
+    # Strict allowlist verification: no sensitive keys or strings leaked anywhere
+    serialized = json.dumps(sessions)
+    for forbidden in [
+        "SecretUser",
+        "Top Secret",
+        "sk-12345",
+        "Do not leak",
+        "preview",
+        "comment",
+        "toolInput",
+        "csrfToken",
+        "C:\\",
+        "/home/",
+    ]:
+        assert forbidden not in serialized
+    for item in sessions:
+        assert set(item.keys()) <= {"agent", "workspace", "state", "last_activity_at", "source", "quota"}
+
+
+def test_orca_cli_provider_graceful_degradation_on_missing_timeout_and_bad_json():
+    # 1. Missing binary
+    called = False
+
+    def should_not_run(_cmd):
+        nonlocal called
+        called = True
+        return subprocess.CompletedProcess(_cmd, 0, "{}", "")
+
+    p_missing = OrcaCliProvider(which_fn=lambda _name: None, runner=should_not_run)
+    assert p_missing.collect() == []
+    assert called is False
+
+    # 2. Timeout
+    def timeout_runner(cmd):
+        raise subprocess.TimeoutExpired(cmd, timeout=2.0)
+
+    p_timeout = OrcaCliProvider(which_fn=lambda _n: "orca", runner=timeout_runner)
+    assert p_timeout.collect() == []
+
+    # 3. Non-zero exit
+    p_nonzero = OrcaCliProvider(
+        which_fn=lambda _n: "orca",
+        runner=lambda cmd: subprocess.CompletedProcess(cmd, 1, "", "error"),
+    )
+    assert p_nonzero.collect() == []
+
+    # 4. Invalid JSON
+    p_bad_json = OrcaCliProvider(
+        which_fn=lambda _n: "orca",
+        runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, "{not valid json", ""),
+    )
+    assert p_bad_json.collect() == []
+
+
+def test_codex_local_provider_rollout_parsing_quota_and_deduplication(tmp_path):
+    now_sec = 1_735_539_600.0
+    codex_dir = tmp_path / ".codex" / "sessions" / "2024" / "12" / "30"
+    codex_dir.mkdir(parents=True)
+
+    # Working rollout with fresh quota and response_item prompt that MUST be ignored
+    working_file = codex_dir / "rollout-working.jsonl"
+    working_lines = [
+        json.dumps(
+            {
+                "timestamp": "2024-12-30T06:15:00Z",
+                "type": "session_meta",
+                "payload": {"id": "s1", "cwd": "C:\\Users\\PrivateName\\code\\desk-console"},
+            }
+        ),
+        json.dumps(
+            {
+                "timestamp": "2024-12-30T06:16:00Z",
+                "type": "response_item",
+                "payload": {"role": "user", "content": "SUPER_SECRET_USER_PROMPT_TOKEN"},
+            }
+        ),
+        json.dumps(
+            {
+                "timestamp": "2024-12-30T06:18:00Z",
+                "type": "event_msg",
+                "payload": {"type": "task_started"},
+            }
+        ),
+        json.dumps(
+            {
+                "timestamp": "2024-12-30T06:18:30Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "rate_limits": {
+                        "primary": {
+                            "used_percent": 34.56,
+                            "window_minutes": 300,
+                            "resets_at": int(now_sec + 3600),
+                            "plan_email": "secret@example.com",
+                        }
+                    },
+                },
+            }
+        ),
+    ]
+    working_file.write_text("\n".join(working_lines) + "\n", encoding="utf-8")
+    os.utime(working_file, (now_sec - 10, now_sec - 10))
+
+    # Idle rollout with expired quota (resets_at <= now -> quota must be omitted)
+    idle_file = codex_dir / "rollout-idle.jsonl"
+    idle_lines = [
+        json.dumps(
+            {
+                "timestamp": "2024-12-30T05:00:00Z",
+                "type": "session_meta",
+                "payload": {"cwd": "/Users/alice/projects/side-tool"},
+            }
+        ),
+        json.dumps(
+            {
+                "timestamp": "2024-12-30T05:05:00Z",
+                "type": "event_msg",
+                "payload": {"type": "task_started"},
+            }
+        ),
+        json.dumps(
+            {
+                "timestamp": "2024-12-30T05:10:00Z",
+                "type": "event_msg",
+                "payload": {"type": "task_complete"},
+            }
+        ),
+        json.dumps(
+            {
+                "timestamp": "2024-12-30T05:10:01Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "rate_limits": {
+                        "primary": {
+                            "used_percent": 80.0,
+                            "window_minutes": 300,
+                            "resets_at": int(now_sec - 60),  # expired
+                        }
+                    },
+                },
+            }
+        ),
+    ]
+    idle_file.write_text("\n".join(idle_lines) + "\n", encoding="utf-8")
+    os.utime(idle_file, (now_sec - 3000, now_sec - 3000))
+
+    codex_provider = CodexLocalProvider(sessions_root=tmp_path / ".codex" / "sessions", time_fn=lambda: now_sec)
+    empty_orca = OrcaCliProvider(which_fn=lambda _n: None, time_fn=lambda: now_sec)
+    empty_claude = ClaudeLocalProvider(projects_root=tmp_path / ".claude" / "projects", time_fn=lambda: now_sec)
+
+    collector = AiSessionCollector(
+        orca_provider=empty_orca,
+        codex_provider=codex_provider,
+        claude_provider=empty_claude,
+        time_fn=lambda: now_sec,
+    )
+    payload = collector.collect()
+    assert payload["type"] == "ai_sessions"
+    assert payload["timestamp"] == int(now_sec * 1000)
+    assert payload["note"] == NOTE_WITH_QUOTA
+    assert len(payload["sessions"]) == 2
+
+    s_working, s_idle = payload["sessions"]
+    assert s_working == {
+        "agent": "codex",
+        "workspace": "desk-console",
+        "state": "working",
+        "source": "codex_local",
+        "last_activity_at": "2024-12-30T06:18:00Z",
+        "quota": {
+            "used_percent": 34.6,
+            "window_minutes": 300,
+            "resets_at": int(now_sec + 3600),
+        },
+    }
+    assert s_idle == {
+        "agent": "codex",
+        "workspace": "side-tool",
+        "state": "idle",
+        "source": "codex_local",
+        "last_activity_at": "2024-12-30T05:10:00Z",
+    }
+    dumped = json.dumps(payload)
+    assert "SUPER_SECRET_USER_PROMPT_TOKEN" not in dumped
+    assert "PrivateName" not in dumped
+    assert "secret@example.com" not in dumped
+
+    # Deduplication when Orca already reports a codex session (attaches fresh quota without duplicating)
+    orca_with_codex = OrcaCliProvider(
+        which_fn=lambda _n: "orca",
+        runner=lambda cmd: subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "agents": [
+                            {
+                                "agent": "codex",
+                                "workspace": "desk-console",
+                                "state": "working",
+                                "updatedAt": int((now_sec - 5) * 1000),
+                            }
+                        ]
+                    },
+                }
+            ),
+            "",
+        ),
+        time_fn=lambda: now_sec,
+    )
+    collector_dedup = AiSessionCollector(
+        orca_provider=orca_with_codex,
+        codex_provider=codex_provider,
+        claude_provider=empty_claude,
+        time_fn=lambda: now_sec,
+    )
+    dedup_payload = collector_dedup.collect()
+    assert len(dedup_payload["sessions"]) == 1
+    assert dedup_payload["sessions"][0]["source"] == "orca"
+    assert dedup_payload["sessions"][0]["quota"]["used_percent"] == 34.6
+    assert dedup_payload["note"] == NOTE_WITH_QUOTA
+
+
+def test_websocket_live_ai_sessions_broadcast_authenticated_only():
+    class MockAiCollector:
+        def __init__(self):
+            self.calls = 0
+
+        def collect(self):
+            self.calls += 1
+            return {
+                "type": "ai_sessions",
+                "timestamp": 1_735_539_600_000 + self.calls * 1000,
+                "sessions": [
+                    {
+                        "agent": "antigravity",
+                        "workspace": "phone-desktop-control",
+                        "state": "working",
+                        "last_activity_at": "2026-12-30T06:15:00Z",
+                        "source": "orca",
+                    }
+                ],
+                "note": NOTE_NO_QUOTA,
+            }
+
+    mock_ai = MockAiCollector()
+    app = create_app(
+        sample_config(),
+        metrics_interval=10.0,
+        ai_session_collector=mock_ai,
+        ai_sessions_interval=0.05,
+    )
+
+    with TestClient(app) as client:
+        # No authenticated clients -> stays idle
+        time.sleep(0.12)
+        assert mock_ai.calls == 0
+
+        # Unauthenticated client must not trigger collection or receive ai_sessions
+        with client.websocket_connect("/ws") as ws_unauth_alone:
+            time.sleep(0.12)
+            assert mock_ai.calls == 0
+            ws_unauth_alone.send_json({"type": "hello", "token": "wrong"})
+            with pytest.raises(Exception) as exc_info:
+                ws_unauth_alone.receive_json()
+            assert getattr(exc_info.value, "code", None) == 4001
+
+        # Authenticated client receives ai_sessions while concurrent unauthenticated client does not
+        with client.websocket_connect("/ws") as ws_auth:
+            ws_auth.send_json({"type": "hello", "token": "test-secret", "protocol_version": "0.4"})
+            welcome = ws_auth.receive_json()
+            assert welcome["type"] == "welcome"
+            assert welcome["protocol_version"] == "0.4"
+
+            with client.websocket_connect("/ws") as ws_unauth:
+                msg = ws_auth.receive_json()
+                assert msg["type"] == "ai_sessions"
+                assert msg["note"] == NOTE_NO_QUOTA
+                assert msg["sessions"] == [
+                    {
+                        "agent": "antigravity",
+                        "workspace": "phone-desktop-control",
+                        "state": "working",
+                        "last_activity_at": "2026-12-30T06:15:00Z",
+                        "source": "orca",
+                    }
+                ]
+                assert mock_ai.calls >= 1
+
+                ws_unauth.send_json({"type": "hello", "token": "wrong"})
+                with pytest.raises(Exception) as exc_info2:
+                    ws_unauth.receive_json()
+                assert getattr(exc_info2.value, "code", None) == 4001

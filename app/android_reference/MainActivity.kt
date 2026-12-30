@@ -1,6 +1,9 @@
 package com.example.desk_console
 
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -12,22 +15,24 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 /**
- * Android reference MainActivity for Desk Console (M0 + M1).
+ * Android MainActivity for Desk Console (M0–M3 / Protocol v0.4).
  *
  * Bridges the `desk_console/device_control` MethodChannel used by
- * `lib/services/device_control_service.dart` so landscape lock, immersive
- * sticky fullscreen, and `FLAG_KEEP_SCREEN_ON` remain reliable on Android 13 /
- * Funtouch OS 13 (e.g. vivo Y27 5G) as well as other Android devices.
- *
- * Note: Update the `package` declaration above to match the applicationId /
- * package name generated when running `flutter create . --platforms=android`.
+ * `lib/services/device_control_service.dart`:
+ * - Sensor landscape orientation lock
+ * - Immersive sticky fullscreen (with Android 13 / Funtouch OS focus recovery)
+ * - Foreground `FLAG_KEEP_SCREEN_ON`
+ * - `getBatteryStatus` via sticky `ACTION_BATTERY_CHANGED` intent
+ * - `setNightDim` window screen brightness override (`0.08f` / system default)
  */
 class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL_NAME = "desk_console/device_control"
+        private const val NIGHT_DIM_BRIGHTNESS = 0.08f
     }
 
     private var immersiveEnabled: Boolean = true
+    private var nightDimEnabled: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -49,6 +54,9 @@ class MainActivity : FlutterActivity() {
                         applyLandscapeLock()
                         applyKeepScreenOn(true)
                         applyImmersiveMode(true)
+                        if (nightDimEnabled) {
+                            applyNightDim(true)
+                        }
                     }
                     result.success(null)
                 }
@@ -76,6 +84,18 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
 
+                "setNightDim" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    runOnUiThread {
+                        applyNightDim(enabled)
+                    }
+                    result.success(null)
+                }
+
+                "getBatteryStatus" -> {
+                    result.success(readBatteryStatus())
+                }
+
                 else -> result.notImplemented()
             }
         }
@@ -98,6 +118,53 @@ class MainActivity : FlutterActivity() {
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
+    }
+
+    private fun applyNightDim(enabled: Boolean) {
+        nightDimEnabled = enabled
+        val params = window.attributes
+        params.screenBrightness = if (enabled) {
+            NIGHT_DIM_BRIGHTNESS
+        } else {
+            WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
+        window.attributes = params
+    }
+
+    private fun readBatteryStatus(): Map<String, Any> {
+        val batteryIntent = registerReceiver(
+            null,
+            IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        ) ?: return mapOf(
+            "level" to -1,
+            "isCharging" to false,
+            "status" to "unknown"
+        )
+
+        val rawLevel = batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val rawScale = batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        val level = if (rawLevel >= 0 && rawScale > 0) {
+            ((rawLevel * 100) / rawScale).coerceIn(0, 100)
+        } else {
+            -1
+        }
+
+        val statusInt = batteryIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val plugged = batteryIntent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+
+        val (status, isCharging) = when (statusInt) {
+            BatteryManager.BATTERY_STATUS_CHARGING -> "charging" to true
+            BatteryManager.BATTERY_STATUS_FULL -> "full" to (plugged != 0)
+            BatteryManager.BATTERY_STATUS_DISCHARGING,
+            BatteryManager.BATTERY_STATUS_NOT_CHARGING -> "discharging" to false
+            else -> "unknown" to (plugged != 0)
+        }
+
+        return mapOf(
+            "level" to level,
+            "isCharging" to isCharging,
+            "status" to status
+        )
     }
 
     private fun applyImmersiveMode(enabled: Boolean) {

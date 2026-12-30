@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:desk_console/models/connection_config.dart';
 import 'package:desk_console/models/protocol_messages.dart';
 import 'package:desk_console/services/action_throttle.dart';
+import 'package:desk_console/services/device_control_service.dart';
 import 'package:desk_console/services/reconnect_policy.dart';
 import 'package:desk_console/services/ws_client.dart';
 
@@ -66,7 +67,7 @@ void main() {
         'type': 'hello',
         'token': 'test-pairing-token',
         'app_version': '0.1.0',
-        'protocol_version': '0.3',
+        'protocol_version': '0.4',
       });
 
       channel.serverSend(<String, Object?>{
@@ -498,10 +499,10 @@ void main() {
       });
       await _pumpEventQueue();
 
-      // Forward-compatibility: unknown M2 `metrics` & malformed frames ignored.
+      // Forward-compatibility: unknown future message types & malformed frames ignored.
       channels.first.serverSend(<String, Object?>{
-        'type': 'metrics',
-        'cpu_percent': 31.2,
+        'type': 'future_event_v99',
+        'value': 31.2,
       });
       channels.first.serverSendRaw('not-json');
       await _pumpEventQueue();
@@ -543,6 +544,171 @@ void main() {
             channels.length >= 2,
         isTrue,
       );
+    });
+
+    test('tracks latestMetrics and caps rolling histories at 60 samples',
+        () async {
+      final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+      late FakeWebSocketChannel channel;
+
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        channelFactory: (Uri _) {
+          channel = FakeWebSocketChannel();
+          return channel;
+        },
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize();
+      await _pumpEventQueue();
+      channel.serverSend(<String, Object?>{
+        'type': 'welcome',
+        'ok': true,
+        'server_version': '0.4.0',
+        'protocol_version': '0.4',
+        'buttons': sampleButtons,
+      });
+      await _pumpEventQueue();
+
+      // Emit 65 metrics samples; rolling histories must stay capped at 60.
+      for (var i = 1; i <= 65; i++) {
+        channel.serverSend(<String, Object?>{
+          'type': 'metrics',
+          'timestamp': 1735452000000 + i * 1000,
+          'cpu_percent': i.toDouble(),
+          'memory_percent': 55.0,
+          'memory_used_bytes': 8589934592,
+          'memory_total_bytes': 17179869184,
+          'net_upload_bps': i * 100,
+          'net_download_bps': i * 1000,
+          'uptime_seconds': 3600 + i,
+        });
+      }
+      await _pumpEventQueue();
+
+      expect(controller.latestMetrics, isNotNull);
+      expect(controller.latestMetrics!.cpuPercent, 65.0);
+      expect(controller.cpuHistory, hasLength(60));
+      expect(controller.cpuHistory.first, 6.0);
+      expect(controller.cpuHistory.last, 65.0);
+      expect(controller.netDownHistory, hasLength(60));
+      expect(controller.netDownHistory.first, 6000.0);
+      expect(controller.netDownHistory.last, 65000.0);
+      expect(controller.netUpHistory, hasLength(60));
+      expect(controller.netUpHistory.first, 600.0);
+      expect(controller.netUpHistory.last, 6500.0);
+    });
+
+    test('loads, toggles, and persists Night Dim mode via DeviceControlService',
+        () async {
+      final storage = InMemorySettingsStorage(nightDimEnabled: true);
+      final appliedNightDim = <bool>[];
+      final deviceControl = DeviceControlService(
+        enableWakelock: () async {},
+        disableWakelock: () async {},
+        onSetNightDim: (bool enabled) async {
+          appliedNightDim.add(enabled);
+        },
+      );
+
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        deviceControlService: deviceControl,
+        channelFactory: (Uri _) => FakeWebSocketChannel(),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize();
+      expect(controller.nightDimEnabled, isTrue);
+      expect(appliedNightDim, <bool>[true]);
+
+      await controller.setNightDimEnabled(false);
+      expect(controller.nightDimEnabled, isFalse);
+      expect(storage.nightDimEnabled, isFalse);
+      expect(storage.saveNightDimCount, 1);
+      expect(appliedNightDim, <bool>[true, false]);
+    });
+
+    test(
+        'updates aiSessions and aiSessionsNote in place without disconnecting or disturbing buttons/metrics',
+        () async {
+      final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+      final channels = <FakeWebSocketChannel>[];
+
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        channelFactory: (Uri _) {
+          final ch = FakeWebSocketChannel();
+          channels.add(ch);
+          return ch;
+        },
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize();
+      await _pumpEventQueue();
+      expect(channels, hasLength(1));
+
+      channels.first.serverSend(<String, Object?>{
+        'type': 'welcome',
+        'ok': true,
+        'server_version': '0.4.0',
+        'protocol_version': '0.4',
+        'buttons': sampleButtons,
+      });
+      channels.first.serverSend(<String, Object?>{
+        'type': 'metrics',
+        'timestamp': 1735539600000,
+        'cpu_percent': 20.0,
+        'memory_percent': 50.0,
+        'memory_used_bytes': 8589934592,
+        'memory_total_bytes': 17179869184,
+        'net_upload_bps': 1000,
+        'net_download_bps': 5000,
+        'uptime_seconds': 3600,
+      });
+      await _pumpEventQueue();
+
+      expect(controller.aiSessions, isEmpty);
+      expect(controller.aiSessionsNote, isNull);
+
+      channels.first.serverSend(<String, Object?>{
+        'type': 'ai_sessions',
+        'timestamp': 1735539601000,
+        'sessions': <Map<String, Object?>>[
+          <String, Object?>{
+            'agent': 'antigravity',
+            'workspace': 'phone-desktop-control',
+            'state': 'working',
+            'last_activity_at': '2026-12-30T06:15:00Z',
+            'source': 'orca',
+          },
+          <String, Object?>{
+            'agent': 'codex',
+            'workspace': 'phone-desktop-control',
+            'state': 'idle',
+            'last_activity_at': '2026-12-30T06:12:00Z',
+            'source': 'orca',
+            'quota': <String, Object?>{
+              'used_percent': 14.0,
+              'window_minutes': 43200,
+              'resets_at': 1738131300,
+            },
+          },
+        ],
+        'note': 'Read-only local state',
+      });
+      await _pumpEventQueue();
+
+      expect(channels, hasLength(1));
+      expect(controller.isConnected, isTrue);
+      expect(controller.buttons, hasLength(2));
+      expect(controller.latestMetrics, isNotNull);
+      expect(controller.aiSessions, hasLength(2));
+      expect(controller.aiSessions.first.agent, 'antigravity');
+      expect(controller.aiSessions.last.quota?.usedPercent, 14.0);
+      expect(controller.aiSessionsNote, 'Read-only local state');
     });
   });
 }

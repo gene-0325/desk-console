@@ -3,7 +3,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:desk_console/models/connection_config.dart';
 
-/// Persistence contract for connection settings (host, port, and secure token).
+/// Persistence contract for connection settings (host, port, secure token)
+/// and local UI preferences (night dim mode).
 abstract class SettingsStorage {
   /// Loads saved connection settings, or returns `null` if incomplete/unset.
   Future<ConnectionConfig?> load();
@@ -11,12 +12,18 @@ abstract class SettingsStorage {
   /// Persists [config] (host/port in shared preferences, token in secure storage).
   Future<void> save(ConnectionConfig config);
 
-  /// Removes all saved connection settings.
+  /// Loads whether Night Dim mode is enabled (defaults to `false`).
+  Future<bool> loadNightDimEnabled();
+
+  /// Persists whether Night Dim mode is enabled.
+  Future<void> saveNightDimEnabled(bool enabled);
+
+  /// Removes all saved connection settings and preferences.
   Future<void> clear();
 }
 
-/// Default device implementation backed by `shared_preferences` (host, port)
-/// and `flutter_secure_storage` (pairing token).
+/// Default device implementation backed by `shared_preferences` (host, port,
+/// night dim preference) and `flutter_secure_storage` (pairing token).
 class DeviceSettingsStorage implements SettingsStorage {
   DeviceSettingsStorage({
     FlutterSecureStorage? secureStorage,
@@ -28,6 +35,7 @@ class DeviceSettingsStorage implements SettingsStorage {
   static const String hostKey = 'desk_console.host';
   static const String portKey = 'desk_console.port';
   static const String tokenKey = 'desk_console.token';
+  static const String nightDimKey = 'desk_console.night_dim_enabled';
 
   final FlutterSecureStorage _secureStorage;
   final Future<SharedPreferences> Function() _preferencesProvider;
@@ -68,10 +76,23 @@ class DeviceSettingsStorage implements SettingsStorage {
   }
 
   @override
+  Future<bool> loadNightDimEnabled() async {
+    final prefs = await _preferencesProvider();
+    return prefs.getBool(nightDimKey) ?? false;
+  }
+
+  @override
+  Future<void> saveNightDimEnabled(bool enabled) async {
+    final prefs = await _preferencesProvider();
+    await prefs.setBool(nightDimKey, enabled);
+  }
+
+  @override
   Future<void> clear() async {
     final prefs = await _preferencesProvider();
     await prefs.remove(hostKey);
     await prefs.remove(portKey);
+    await prefs.remove(nightDimKey);
     await _secureStorage.delete(key: tokenKey);
   }
 }

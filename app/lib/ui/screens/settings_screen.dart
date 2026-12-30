@@ -7,7 +7,7 @@ import 'package:desk_console/ui/widgets/glass_surface.dart';
 import 'package:desk_console/utils/color_utils.dart';
 
 /// Landscape-safe scrollable Dark Glassmorphism configuration screen for
-/// LAN host, port, and pairing token.
+/// LAN host, port, pairing token, and M3 Night Dim brightness mode.
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
     super.key,
@@ -28,6 +28,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _tokenController;
 
   bool _obscureToken = true;
+  bool _nightDimEnabled = false;
   bool _isSaving = false;
 
   @override
@@ -39,6 +40,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       text: (existing?.port ?? ConnectionConfig.defaultPort).toString(),
     );
     _tokenController = TextEditingController(text: existing?.token ?? '');
+    _nightDimEnabled = widget.controller.nightDimEnabled;
   }
 
   @override
@@ -47,6 +49,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _portController.dispose();
     _tokenController.dispose();
     super.dispose();
+  }
+
+  Future<void> _handleNightDimToggle(bool enabled) async {
+    setState(() {
+      _nightDimEnabled = enabled;
+    });
+    try {
+      await widget.controller.setNightDimEnabled(enabled);
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: Color.alphaBlend(
+            ColorUtils.withAlphaFactor(DarkGlassPalette.failureGlow, 0.24),
+            ColorUtils.withAlphaFactor(DarkGlassPalette.surfaceElevated, 0.95),
+          ),
+          content: Text('儲存亮度模式失敗：$error'),
+        ),
+      );
+    }
   }
 
   Future<void> _handleSave() async {
@@ -70,6 +95,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
 
     try {
+      await widget.controller.setNightDimEnabled(_nightDimEnabled);
       await widget.controller.updateConfig(newConfig);
       if (!mounted) {
         return;
@@ -135,7 +161,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       border: enabledBorder,
       enabledBorder: enabledBorder,
       focusedBorder: focusedBorder,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
     );
   }
 
@@ -162,14 +188,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
         accentColor: accentColor,
         child: SafeArea(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 580),
                 child: Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 20,
-                    vertical: 18,
+                    vertical: 16,
                   ),
                   decoration: DarkGlassPalette.cardDecoration(
                     accentColor: accentColor,
@@ -226,7 +252,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ),
                           ],
                         ),
-                        const SizedBox(height: 14),
+                        const SizedBox(height: 12),
                         TextFormField(
                           key: const Key('settings_token_field'),
                           controller: _tokenController,
@@ -261,7 +287,81 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ),
                           validator: ConnectionConfig.validateToken,
                         ),
-                        const SizedBox(height: 16),
+                        const SizedBox(height: 12),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(12),
+                            color: ColorUtils.withAlphaFactor(
+                              DarkGlassPalette.bgTopLeft,
+                              0.48,
+                            ),
+                            border: Border.all(
+                              color: ColorUtils.withAlphaFactor(
+                                _nightDimEnabled ? accentColor : Colors.white,
+                                _nightDimEnabled ? 0.45 : 0.12,
+                              ),
+                            ),
+                          ),
+                          child: Row(
+                            children: <Widget>[
+                              Icon(
+                                _nightDimEnabled
+                                    ? Icons.dark_mode_rounded
+                                    : Icons.light_mode_rounded,
+                                size: 20,
+                                color: _nightDimEnabled
+                                    ? accentColor
+                                    : ColorUtils.withAlphaFactor(
+                                        Colors.white,
+                                        0.78,
+                                      ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    const Text(
+                                      '亮度模式',
+                                      style: TextStyle(
+                                        color: Color(0xFFF8FAFC),
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    Text(
+                                      _nightDimEnabled
+                                          ? '夜間調暗（護眼省電）'
+                                          : '常亮全亮',
+                                      key: const Key(
+                                        'settings_brightness_mode_label',
+                                      ),
+                                      style: TextStyle(
+                                        color: ColorUtils.withAlphaFactor(
+                                          Colors.white,
+                                          0.66,
+                                        ),
+                                        fontSize: 11.5,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Switch(
+                                key: const Key('settings_night_dim_switch'),
+                                value: _nightDimEnabled,
+                                onChanged:
+                                    _isSaving ? null : _handleNightDimToggle,
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 14),
                         Row(
                           children: <Widget>[
                             Expanded(

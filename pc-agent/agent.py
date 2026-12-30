@@ -15,6 +15,7 @@ import socket
 import string
 import tempfile
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -25,12 +26,14 @@ from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketD
 from fastapi.responses import FileResponse, RedirectResponse
 
 from actions import ActionExecutor, clean_path_target, validate_action_url
+from ai_sessions import AiSessionCollector
+from metrics import MetricsCollector
 
 BASE_DIR = Path(__file__).resolve().parent
 ADMIN_DIR = (BASE_DIR.parent / "admin").resolve()
 CONFIG_PATH = BASE_DIR / "config.yaml"
 EXAMPLE_PATH = BASE_DIR / "config.example.yaml"
-PROTOCOL_VERSION = "0.3"
+PROTOCOL_VERSION = "0.4"
 SERVER_VERSION = "0.2.0"
 
 DEFAULT_THEME: dict[str, str] = {
@@ -47,16 +50,38 @@ logger = logging.getLogger("pc_agent")
 
 
 class ConnectionManager:
-    """Tracks authenticated WebSocket clients for live `buttons_updated` broadcasts."""
+    """Tracks authenticated WebSocket clients for live `buttons_updated`, `metrics`, and `ai_sessions` broadcasts."""
 
     def __init__(self) -> None:
         self.clients: set[WebSocket] = set()
+        self._client_joined: asyncio.Event | None = None
+
+    def _get_join_event(self) -> asyncio.Event:
+        if self._client_joined is None:
+            self._client_joined = asyncio.Event()
+        return self._client_joined
 
     async def add(self, ws: WebSocket) -> None:
         self.clients.add(ws)
+        self._get_join_event().set()
 
     def remove(self, ws: WebSocket) -> None:
         self.clients.discard(ws)
+
+    async def wait_for_client(self) -> None:
+        event = self._get_join_event()
+        while len(self.clients) == 0:
+            event.clear()
+            await event.wait()
+
+    async def wait_interval_or_join(self, timeout: float) -> bool:
+        event = self._get_join_event()
+        event.clear()
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
 
     @property
     def count(self) -> int:
@@ -370,9 +395,14 @@ def _list_root_entries() -> list[dict[str, Any]]:
     return [{"name": "/", "path": "/", "is_dir": True, "ext": ""}]
 
 
-def create_app(config: dict[str, Any], executor: ActionExecutor | None = None) -> FastAPI:
-    app = FastAPI()
-
+def create_app(
+    config: dict[str, Any],
+    executor: ActionExecutor | None = None,
+    metrics_collector: MetricsCollector | None = None,
+    metrics_interval: float = 1.0,
+    ai_session_collector: AiSessionCollector | None = None,
+    ai_sessions_interval: float = 5.0,
+) -> FastAPI:
     # Ensure in-memory config fields are normalized even for minimal test configs.
     server = dict(config.get("server") or {})
     token = server.get("token") if _is_valid_token(server.get("token")) else config.get("token")
@@ -389,9 +419,71 @@ def create_app(config: dict[str, Any], executor: ActionExecutor | None = None) -
 
     action_executor = executor or ActionExecutor(config["buttons"])
     manager = ConnectionManager()
+    collector = metrics_collector if metrics_collector is not None else MetricsCollector()
+    interval = max(0.001, float(metrics_interval))
+    ai_collector = ai_session_collector if ai_session_collector is not None else AiSessionCollector()
+    ai_interval = max(0.001, float(ai_sessions_interval))
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        async def _metrics_loop() -> None:
+            while True:
+                await asyncio.sleep(interval)
+                if len(manager.clients) == 0:
+                    continue
+                try:
+                    payload = await asyncio.to_thread(collector.collect)
+                    if len(manager.clients) > 0:
+                        await manager.broadcast(payload)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Error in background metrics broadcast loop")
+
+        async def _ai_sessions_loop() -> None:
+            while True:
+                if len(manager.clients) == 0:
+                    await manager.wait_for_client()
+                    # Short settle delay so newly authenticated phones receive an initial snapshot quickly without waiting 5s.
+                    await asyncio.sleep(min(ai_interval, 0.25))
+                    if len(manager.clients) == 0:
+                        continue
+                else:
+                    joined = await manager.wait_interval_or_join(ai_interval)
+                    if len(manager.clients) == 0:
+                        continue
+                    if joined:
+                        await asyncio.sleep(min(ai_interval, 0.25))
+                        if len(manager.clients) == 0:
+                            continue
+                try:
+                    payload = await asyncio.to_thread(ai_collector.collect)
+                    if len(manager.clients) > 0:
+                        await manager.broadcast(payload)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Error in background ai_sessions broadcast loop")
+
+        metrics_task = asyncio.create_task(_metrics_loop())
+        ai_sessions_task = asyncio.create_task(_ai_sessions_loop())
+        try:
+            yield
+        finally:
+            for bg_task in (metrics_task, ai_sessions_task):
+                bg_task.cancel()
+            for bg_task in (metrics_task, ai_sessions_task):
+                try:
+                    await bg_task
+                except asyncio.CancelledError:
+                    pass
+
+    app = FastAPI(lifespan=lifespan)
     app.state.config = config
     app.state.executor = action_executor
     app.state.connections = manager
+    app.state.metrics_collector = collector
+    app.state.ai_session_collector = ai_collector
 
     @app.get("/admin", include_in_schema=False)
     async def admin_redirect(request: Request) -> RedirectResponse:

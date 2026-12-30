@@ -2,10 +2,10 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
-/// Protocol constants aligned with `shared/protocol.md` (Protocol v0.3).
+/// Protocol constants aligned with `shared/protocol.md` (Protocol v0.4).
 abstract final class ProtocolConstants {
   static const String appVersion = '0.1.0';
-  static const String protocolVersion = '0.3';
+  static const String protocolVersion = '0.4';
   static const int closeCodeNormal = 1000;
   static const int closeCodeUnauthorized = 4001;
 }
@@ -20,7 +20,7 @@ abstract final class ProtocolErrorCode {
 }
 
 /// Immutable console theme metadata exchanged in `welcome` and `buttons_updated`
-/// (Protocol v0.3, section 3).
+/// (Protocol v0.3+).
 @immutable
 class ConsoleThemeConfig {
   const ConsoleThemeConfig({
@@ -115,6 +115,311 @@ class ConsoleThemeConfig {
   String toString() => 'ConsoleThemeConfig(style: $style, accent: $accent)';
 }
 
+/// Optional GPU telemetry payload inside `metrics` (Protocol v0.4).
+@immutable
+class GpuMetrics {
+  const GpuMetrics({
+    this.name,
+    required this.utilizationPercent,
+    required this.vramUsedBytes,
+    required this.vramTotalBytes,
+    this.temperatureC,
+  });
+
+  final String? name;
+  final double utilizationPercent;
+  final int vramUsedBytes;
+  final int vramTotalBytes;
+  final double? temperatureC;
+
+  static GpuMetrics? tryFromJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) {
+      return null;
+    }
+    final utilization = _asDouble(raw['utilization_percent']);
+    final vramUsed = _asNonNegativeInt(raw['vram_used_bytes']);
+    final vramTotal = _asNonNegativeInt(raw['vram_total_bytes']);
+    if (utilization == null || vramUsed == null || vramTotal == null) {
+      return null;
+    }
+    final rawName = _asString(raw['name'])?.trim();
+    final name = (rawName != null && rawName.isNotEmpty) ? rawName : null;
+    final temperatureC = _asDouble(raw['temperature_c']);
+
+    return GpuMetrics(
+      name: name,
+      utilizationPercent: utilization.clamp(0.0, 100.0).toDouble(),
+      vramUsedBytes: vramUsed,
+      vramTotalBytes: vramTotal,
+      temperatureC: temperatureC,
+    );
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (name != null) 'name': name,
+        'utilization_percent': utilizationPercent,
+        'vram_used_bytes': vramUsedBytes,
+        'vram_total_bytes': vramTotalBytes,
+        if (temperatureC != null) 'temperature_c': temperatureC,
+      };
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is GpuMetrics &&
+        other.name == name &&
+        other.utilizationPercent == utilizationPercent &&
+        other.vramUsedBytes == vramUsedBytes &&
+        other.vramTotalBytes == vramTotalBytes &&
+        other.temperatureC == temperatureC;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        name,
+        utilizationPercent,
+        vramUsedBytes,
+        vramTotalBytes,
+        temperatureC,
+      );
+
+  @override
+  String toString() =>
+      'GpuMetrics(name: $name, util: $utilizationPercent%, '
+      'vram: $vramUsedBytes/$vramTotalBytes, temp: $temperatureC)';
+}
+
+/// Optional temperature telemetry payload inside `metrics` (Protocol v0.4).
+@immutable
+class TemperatureMetrics {
+  const TemperatureMetrics({
+    this.gpuC,
+    this.cpuC,
+  });
+
+  final double? gpuC;
+  final double? cpuC;
+
+  static TemperatureMetrics? tryFromJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) {
+      return null;
+    }
+    final gpuC = _asDouble(raw['gpu_c']);
+    final cpuC = _asDouble(raw['cpu_c']);
+    if (gpuC == null && cpuC == null) {
+      return null;
+    }
+    return TemperatureMetrics(gpuC: gpuC, cpuC: cpuC);
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        if (gpuC != null) 'gpu_c': gpuC,
+        if (cpuC != null) 'cpu_c': cpuC,
+      };
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is TemperatureMetrics &&
+        other.gpuC == gpuC &&
+        other.cpuC == cpuC;
+  }
+
+  @override
+  int get hashCode => Object.hash(gpuC, cpuC);
+
+  @override
+  String toString() => 'TemperatureMetrics(gpuC: $gpuC, cpuC: $cpuC)';
+}
+
+/// Optional locally cached numeric quota snapshot inside `ai_sessions`
+/// (Protocol v0.4, section 11).
+@immutable
+class AiSessionQuota {
+  const AiSessionQuota({
+    required this.usedPercent,
+    this.windowMinutes,
+    this.resetsAt,
+  });
+
+  final double usedPercent;
+  final int? windowMinutes;
+  final int? resetsAt;
+
+  static AiSessionQuota? tryFromJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) {
+      return null;
+    }
+    final used = _asDouble(raw['used_percent']);
+    if (used == null || used < 0.0 || used > 100.0) {
+      return null;
+    }
+    final windowMinutes = _asPositiveInt(raw['window_minutes']);
+    final resetsAt = _asPositiveInt(raw['resets_at']);
+
+    return AiSessionQuota(
+      usedPercent: used,
+      windowMinutes: windowMinutes,
+      resetsAt: resetsAt,
+    );
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'used_percent': usedPercent,
+        if (windowMinutes != null) 'window_minutes': windowMinutes,
+        if (resetsAt != null) 'resets_at': resetsAt,
+      };
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is AiSessionQuota &&
+        other.usedPercent == usedPercent &&
+        other.windowMinutes == windowMinutes &&
+        other.resetsAt == resetsAt;
+  }
+
+  @override
+  int get hashCode => Object.hash(usedPercent, windowMinutes, resetsAt);
+
+  @override
+  String toString() =>
+      'AiSessionQuota(used: $usedPercent%, window: $windowMinutes, resetsAt: $resetsAt)';
+}
+
+/// Strictly read-only sanitized AI session summary (`ai_sessions.sessions[]`).
+@immutable
+class AiSessionInfo {
+  const AiSessionInfo({
+    required this.agent,
+    required this.workspace,
+    required this.state,
+    required this.source,
+    this.lastActivityAt,
+    this.quota,
+  });
+
+  static const Set<String> allowedStates = <String>{
+    'working',
+    'waiting',
+    'idle',
+    'unknown',
+  };
+
+  final String agent;
+  final String workspace;
+  final String state;
+  final DateTime? lastActivityAt;
+  final String source;
+  final AiSessionQuota? quota;
+
+  static AiSessionInfo? tryFromJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) {
+      return null;
+    }
+    final agent = _asNonEmptyString(raw['agent'])?.trim();
+    final workspace = _asNonEmptyString(raw['workspace'])?.trim();
+    if (agent == null || workspace == null) {
+      return null;
+    }
+
+    final rawState = _asString(raw['state'])?.trim().toLowerCase() ?? 'unknown';
+    final state = allowedStates.contains(rawState) ? rawState : 'unknown';
+    final source = _asNonEmptyString(raw['source'])?.trim() ?? 'unknown';
+    final lastActivityAt = _parseDateTimeUtc(raw['last_activity_at']);
+    final quota = AiSessionQuota.tryFromJson(raw['quota']);
+
+    return AiSessionInfo(
+      agent: agent,
+      workspace: workspace,
+      state: state,
+      lastActivityAt: lastActivityAt,
+      source: source,
+      quota: quota,
+    );
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'agent': agent,
+        'workspace': workspace,
+        'state': state,
+        if (lastActivityAt != null)
+          'last_activity_at': lastActivityAt!.toUtc().toIso8601String(),
+        'source': source,
+        if (quota != null) 'quota': quota!.toJson(),
+      };
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is AiSessionInfo &&
+        other.agent == agent &&
+        other.workspace == workspace &&
+        other.state == state &&
+        other.lastActivityAt == lastActivityAt &&
+        other.source == source &&
+        other.quota == quota;
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(agent, workspace, state, lastActivityAt, source, quota);
+
+  @override
+  String toString() =>
+      'AiSessionInfo(agent: $agent, workspace: $workspace, state: $state, source: $source)';
+}
+
+/// Server -> Client read-only local AI sessions status push (`type: "ai_sessions"`).
+@immutable
+class AiSessionsMessage extends ProtocolMessage {
+  const AiSessionsMessage({
+    required this.timestamp,
+    required this.sessions,
+    this.note,
+  });
+
+  final int timestamp;
+  final List<AiSessionInfo> sessions;
+  final String? note;
+
+  @override
+  String get type => 'ai_sessions';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': type,
+        'timestamp': timestamp,
+        'sessions': sessions.map((AiSessionInfo s) => s.toJson()).toList(
+              growable: false,
+            ),
+        if (note != null) 'note': note,
+      };
+
+  static AiSessionsMessage? tryFromJson(Map<String, Object?> json) {
+    final rawSessions = json['sessions'];
+    if (rawSessions is! List) {
+      return null;
+    }
+    final parsed = <AiSessionInfo>[];
+    for (final item in rawSessions) {
+      final session = AiSessionInfo.tryFromJson(item);
+      if (session != null) {
+        parsed.add(session);
+      }
+    }
+    final timestamp = _asInt(json['timestamp']) ?? 0;
+    final rawNote = _asString(json['note'])?.trim();
+    final note = (rawNote != null && rawNote.isNotEmpty) ? rawNote : null;
+
+    return AiSessionsMessage(
+      timestamp: timestamp,
+      sessions: List<AiSessionInfo>.unmodifiable(parsed),
+      note: note,
+    );
+  }
+}
+
 /// Base class for all typed protocol messages exchanged over WebSocket JSON.
 @immutable
 sealed class ProtocolMessage {
@@ -125,6 +430,122 @@ sealed class ProtocolMessage {
   Map<String, Object?> toJson();
 
   String toJsonString() => jsonEncode(toJson());
+}
+
+/// Server -> Client 1Hz PC system telemetry message (`type: "metrics"`, M2).
+@immutable
+class SystemMetrics extends ProtocolMessage {
+  const SystemMetrics({
+    required this.timestamp,
+    required this.cpuPercent,
+    required this.memoryPercent,
+    required this.memoryUsedBytes,
+    required this.memoryTotalBytes,
+    required this.netUploadBps,
+    required this.netDownloadBps,
+    required this.uptimeSeconds,
+    this.gpu,
+    this.temperatures,
+  });
+
+  final int timestamp;
+  final double cpuPercent;
+  final double memoryPercent;
+  final int memoryUsedBytes;
+  final int memoryTotalBytes;
+  final double netUploadBps;
+  final double netDownloadBps;
+  final int uptimeSeconds;
+  final GpuMetrics? gpu;
+  final TemperatureMetrics? temperatures;
+
+  /// Effective GPU temperature preferring `gpu.temperature_c`, then
+  /// `temperatures.gpu_c`.
+  double? get effectiveGpuTemperatureC =>
+      gpu?.temperatureC ?? temperatures?.gpuC;
+
+  @override
+  String get type => 'metrics';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': type,
+        'timestamp': timestamp,
+        'cpu_percent': cpuPercent,
+        'memory_percent': memoryPercent,
+        'memory_used_bytes': memoryUsedBytes,
+        'memory_total_bytes': memoryTotalBytes,
+        'net_upload_bps': netUploadBps,
+        'net_download_bps': netDownloadBps,
+        'uptime_seconds': uptimeSeconds,
+        if (gpu != null) 'gpu': gpu!.toJson(),
+        if (temperatures != null) 'temperatures': temperatures!.toJson(),
+      };
+
+  static SystemMetrics? tryFromJson(Map<String, Object?> json) {
+    final cpuPercent = _asDouble(json['cpu_percent']);
+    final memoryPercent = _asDouble(json['memory_percent']);
+    final memoryUsedBytes = _asNonNegativeInt(json['memory_used_bytes']);
+    final memoryTotalBytes = _asNonNegativeInt(json['memory_total_bytes']);
+    final netUploadBps = _asDouble(json['net_upload_bps']);
+    final netDownloadBps = _asDouble(json['net_download_bps']);
+    final uptimeSeconds = _asNonNegativeInt(json['uptime_seconds']);
+
+    if (cpuPercent == null ||
+        memoryPercent == null ||
+        memoryUsedBytes == null ||
+        memoryTotalBytes == null ||
+        netUploadBps == null ||
+        netDownloadBps == null ||
+        uptimeSeconds == null) {
+      return null;
+    }
+
+    final timestamp = _asInt(json['timestamp']) ?? 0;
+
+    return SystemMetrics(
+      timestamp: timestamp,
+      cpuPercent: cpuPercent.clamp(0.0, 100.0).toDouble(),
+      memoryPercent: memoryPercent.clamp(0.0, 100.0).toDouble(),
+      memoryUsedBytes: memoryUsedBytes,
+      memoryTotalBytes: memoryTotalBytes,
+      netUploadBps: netUploadBps < 0 ? 0.0 : netUploadBps,
+      netDownloadBps: netDownloadBps < 0 ? 0.0 : netDownloadBps,
+      uptimeSeconds: uptimeSeconds,
+      gpu: GpuMetrics.tryFromJson(json['gpu']),
+      temperatures: TemperatureMetrics.tryFromJson(json['temperatures']),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is SystemMetrics &&
+        other.timestamp == timestamp &&
+        other.cpuPercent == cpuPercent &&
+        other.memoryPercent == memoryPercent &&
+        other.memoryUsedBytes == memoryUsedBytes &&
+        other.memoryTotalBytes == memoryTotalBytes &&
+        other.netUploadBps == netUploadBps &&
+        other.netDownloadBps == netDownloadBps &&
+        other.uptimeSeconds == uptimeSeconds &&
+        other.gpu == gpu &&
+        other.temperatures == temperatures;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        timestamp,
+        cpuPercent,
+        memoryPercent,
+        memoryUsedBytes,
+        memoryTotalBytes,
+        netUploadBps,
+        netDownloadBps,
+        uptimeSeconds,
+        gpu,
+        temperatures,
+      );
 }
 
 /// Display-only metadata for a quick-launch button received via `welcome`
@@ -446,7 +867,7 @@ class PongMessage extends ProtocolMessage {
   }
 }
 
-/// Forward-compatibility container for unrecognized message types (e.g. M2 `metrics`).
+/// Forward-compatibility container for unrecognized message types.
 @immutable
 class UnknownProtocolMessage extends ProtocolMessage {
   const UnknownProtocolMessage({
@@ -502,6 +923,8 @@ abstract final class ProtocolParser {
       'hello' => HelloMessage.tryFromJson(map),
       'welcome' => WelcomeMessage.tryFromJson(map),
       'buttons_updated' => ButtonsUpdatedMessage.tryFromJson(map),
+      'metrics' => SystemMetrics.tryFromJson(map),
+      'ai_sessions' => AiSessionsMessage.tryFromJson(map),
       'action' => ActionMessage.tryFromJson(map),
       'action_result' => ActionResultMessage.tryFromJson(map),
       'ping' => PingMessage.tryFromJson(map),
@@ -542,6 +965,48 @@ int? _asInt(Object? value) {
   }
   if (value is double && value.isFinite && value == value.truncateToDouble()) {
     return value.toInt();
+  }
+  return null;
+}
+
+int? _asNonNegativeInt(Object? value) {
+  final parsed = _asInt(value);
+  if (parsed == null || parsed < 0) {
+    return null;
+  }
+  return parsed;
+}
+
+int? _asPositiveInt(Object? value) {
+  final parsed = _asInt(value);
+  if (parsed == null || parsed <= 0) {
+    return null;
+  }
+  return parsed;
+}
+
+DateTime? _parseDateTimeUtc(Object? value) {
+  if (value is String) {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) {
+      return null;
+    }
+    return DateTime.tryParse(trimmed)?.toUtc();
+  }
+  if (value is int && value > 0) {
+    // Support both Unix milliseconds (>= 1e11) and Unix seconds.
+    final ms = value >= 100000000000 ? value : value * 1000;
+    return DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true);
+  }
+  return null;
+}
+
+double? _asDouble(Object? value) {
+  if (value is int) {
+    return value.toDouble();
+  }
+  if (value is double && value.isFinite) {
+    return value;
   }
   return null;
 }

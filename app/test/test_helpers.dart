@@ -10,15 +10,19 @@ import 'package:desk_console/services/settings_storage.dart';
 class InMemorySettingsStorage implements SettingsStorage {
   InMemorySettingsStorage({
     ConnectionConfig? initialConfig,
+    this.nightDimEnabled = false,
     this.saveError,
     this.loadError,
   }) : storedConfig = initialConfig;
 
   ConnectionConfig? storedConfig;
+  bool nightDimEnabled;
   Object? saveError;
   Object? loadError;
   int loadCount = 0;
   int saveCount = 0;
+  int loadNightDimCount = 0;
+  int saveNightDimCount = 0;
   int clearCount = 0;
 
   @override
@@ -40,9 +44,22 @@ class InMemorySettingsStorage implements SettingsStorage {
   }
 
   @override
+  Future<bool> loadNightDimEnabled() async {
+    loadNightDimCount += 1;
+    return nightDimEnabled;
+  }
+
+  @override
+  Future<void> saveNightDimEnabled(bool enabled) async {
+    saveNightDimCount += 1;
+    nightDimEnabled = enabled;
+  }
+
+  @override
   Future<void> clear() async {
     clearCount += 1;
     storedConfig = null;
+    nightDimEnabled = false;
   }
 }
 

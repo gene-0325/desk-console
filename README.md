@@ -1,6 +1,6 @@
 # desk-console
 
-把閒置智慧型手機或平板固定放在桌邊，變身成一台專屬的 **Windows 桌面控制台**：點按按鈕即可快速啟動電腦上的程式、捷徑、網頁或資料夾，並可透過電腦端本機網頁編輯器拖曳編排按鈕、即時同步至手機畫面，同時預留即時系統數據監測與時鐘面板。
+把閒置智慧型手機或平板固定放在桌邊，變身成一台專屬的 **Windows 桌面控制台**：點按按鈕即可快速啟動電腦上的程式、捷徑、網頁或資料夾，透過電腦端本機網頁編輯器拖曳編排按鈕並即時同步至手機畫面，同時內建即時系統與 NVIDIA 顯卡數據監測、三頁左右滑動（快速啟動／數據監測／時鐘狀態與夜間調暗）以及本機唯讀 AI Session 狀態小卡。
 
 本專案採 **MIT 授權**開源，手機端使用 **Flutter** 開發（目前優先驗證 Android，保留日後擴充至 iOS／平板／桌面端的彈性），搭配 Windows 端 **Python（FastAPI）** 輕量服務與零建置原生 HTML/CSS/JS 網頁編輯器（`admin/`），透過純區網 WebSocket 即時通訊。
 
@@ -14,8 +14,10 @@
 ┌───────────────────────────┐   Wi-Fi 區網 / WebSocket    ┌───────────────────────────┐
 │   手機端 App (Flutter)     │ ◄─────────────────────────► │  Windows 電腦端服務        │
 │   - 橫放、全螢幕、前景常亮  │   ws://<host>:8765/ws       │  (pc-agent / FastAPI)     │
-│   - 深色玻璃擬態 4×3 按鈕格│   JSON 文字訊息 + Token 驗證 │  - 讀取 config.yaml 白名單 │
-│   - 即時接收 buttons_updated│                             │  - 執行 launch/url/folder │
+│   - 三頁滑動：啟動/監測/時鐘│   JSON 文字訊息 + Token 驗證 │  - 讀取 config.yaml 白名單 │
+│   - 深色玻璃擬態 4×3 按鈕格│   Protocol v0.4             │  - 執行 launch/url/folder │
+│   - 即時監測、電量與夜間調暗│                             │  - psutil + nvidia-smi 監測│
+│   - 本機唯讀 AI Session 狀態│                             │  - 唯讀 AI Session 狀態推播│
 │   - 僅傳送 action_id       │                             │  - 僅限本機 /admin 編輯器  │
 └───────────────────────────┘                             └─────────────▲─────────────┘
                                                                         │ localhost only
@@ -37,10 +39,16 @@
 |---|---|---|
 | **M0 骨架** | `pc-agent` 區網 WebSocket 服務、首次啟動自動產生 `config.yaml` 與隨機 token、常數時間 token 驗證；手機端設定頁、設定保存與指數退避自動重連（上限 30 秒） | **已完成** |
 | **M1 快速啟動** | 伺服器下發按鈕清單、4×3 按鈕格、支援 `launch`（`.exe`／`.lnk`／`.url` 捷徑）／`url`（`http(s)://` 與 `steam://` 等安全協定）／`folder` 白名單動作、即時執行回饋與 1 秒防誤觸 | **已完成** |
-| **M1.5 網頁編輯器、即時同步與深色玻璃擬態美化** | 僅限本機的 `admin/` 網頁編輯器（4×3 拖曳排序、新增／編輯／刪除按鈕、Emoji 選擇器、本機檔案／資料夾瀏覽、自動備份與原子寫入）、`buttons_updated` 即時推播同步、手機端深色玻璃擬態（`dark_glass`）介面與主題強調色下發；協定升級至 v0.3 | **已完成（網頁編輯器與即時同步）** |
-| **M2 數據監測** | `psutil` 每秒推送 CPU／記憶體／網路速率／運行時間、監測頁與 60 秒迷你走勢圖（`metrics` 協定已於 `shared/protocol.md` 預留） | 規劃中 |
-| **M3 體驗打磨** | 三頁左右滑動（快速啟動／數據監測／時鐘狀態頁）、夜間調暗模式 | 規劃中 |
-| **Phase 2** | Tauri 桌面殼（`desktop/`）、手機與電腦開機自啟、QR Code 配對、天氣、媒體／音量控制、GPU／溫度監測 | 規劃中 |
+| **M1.5 網頁編輯器、即時同步與深色玻璃擬態美化** | 僅限本機的 `admin/` 網頁編輯器（4×3 拖曳排序、新增／編輯／刪除按鈕、Emoji 選擇器、本機檔案／資料夾瀏覽、自動備份與原子寫入）、`buttons_updated` 即時推播同步、手機端深色玻璃擬態（`dark_glass`）介面與主題強調色下發；協定升級至 v0.3 | **已完成** |
+| **M2 數據監測** | `pc-agent` 以 `psutil` 每秒推送 CPU／記憶體／網路上傳下載速率／系統運行時間，並選配透過 `nvidia-smi` 讀取 NVIDIA GPU 使用率、VRAM 與溫度（無 NVIDIA 顯卡時自動隱藏不報錯）；App 端採深色玻璃擬態、零 `BackdropFilter` 設計，提供即時卡片與 60 秒 sparkline 走勢圖 | **已完成** |
+| **M3 體驗打磨** | 三頁 `PageView` 左右滑動與底部指示點（快速啟動／數據監測／時鐘與狀態）、時鐘與狀態頁（大時鐘＋日期＋電腦連線狀態＋手機電量與充電狀態）、夜間調暗手動切換與設定持久化（透過 Android 原生視窗亮度調整）、以及斷線自動重連 | **已完成** |
+| **AI Session 唯讀狀態（Phase 3 第一項）** | 協定升級至 v0.4：`pc-agent` 每 5 秒以**本機唯讀／程序與狀態偵測**方式彙整本機 AI Agent 執行狀態，嚴格白名單去敏後推播 `ai_sessions` 至手機端數據監測頁顯示；**不顯示雲端額度／重置時間**（不逆向雲端 API），手機端純唯讀不提供 Allow／Deny 批核 | **已完成（v0.4，見下方限制）** |
+| **Phase 2** | Tauri 桌面殼（`desktop/`）、手機與電腦開機自啟、QR Code 配對、天氣、媒體／音量控制 | 規劃中 |
+
+> **已知限制 — AI Session 唯讀狀態（Phase 3 第一項）**：
+> - 目前僅提供**本機唯讀／程序與狀態偵測**，**不顯示雲端額度／重置時間**（本專案不逆向或呼叫各廠商雲端 API）。
+> - 目前實測**僅 Codex 穩定偵測得到，Claude 與 Antigravity 偵測待後續補強**。
+> - 手機端採純唯讀顯示，**不提供 Allow／Deny 批核或任何遠端操作指令**。
 
 > **關於桌面殼（`desktop/`）**：網頁版編輯器 `http://localhost:8765/admin` 已提供完整的本機圖形化編輯與即時同步體驗；後續規劃以 Tauri 封裝同一份 `admin/` 介面提供獨立視窗與系統匣圖示。
 
@@ -61,13 +69,15 @@ desk-console/
 │   ├── test/                            # Flutter 單元與 Widget 測試
 │   └── pubspec.yaml                     # Dart / Flutter 套件設定
 ├── pc-agent/                            # Windows Python 電腦端服務
-│   ├── agent.py                         # 主程式（FastAPI + WebSocket + localhost 管理 API）
+│   ├── agent.py                         # 主程式（FastAPI + WebSocket v0.4 + localhost 管理 API + 背景推播）
 │   ├── actions.py                       # 白名單動作執行器（.exe/.lnk/.url、安全協定網址、資料夾）
+│   ├── metrics.py                       # psutil 系統監測與選配 nvidia-smi GPU 採集器
+│   ├── ai_sessions.py                   # 純唯讀本機 AI Session 狀態採集與白名單去敏器
 │   ├── config.example.yaml              # 設定檔範本（安全可提交，使用通用佔位設定）
-│   ├── requirements.txt                 # Python 相依套件
-│   └── test_agent.py                    # 單元、WebSocket 與管理 API 安全測試
+│   ├── requirements.txt                 # Python 相依套件（含 FastAPI、uvicorn、PyYAML、psutil）
+│   └── test_agent.py                    # 單元、WebSocket、監測、AI Session 與管理 API 安全測試
 ├── shared/
-│   └── protocol.md                      # WebSocket + JSON 與管理 API 協定規格（v0.3）
+│   └── protocol.md                      # WebSocket + JSON 與管理 API 協定規格（v0.4）
 ├── LICENSE                              # MIT 授權條款
 ├── .gitignore                           # 排除 config.yaml、pc-agent/backups/、虛擬環境與建置產物
 └── README.md                            # 本說明文件
@@ -106,6 +116,10 @@ python agent.py
   - **`launch`**：啟動執行檔（`.exe`／`.bat`／`.cmd`）與 Windows 捷徑（`.lnk`／`.url`），可附帶命令列參數（`string[]`，以 `shell=False` 安全執行），亦會自動清理貼上路徑時帶入的前後雙引號。
   - **`url`**：開啟網頁（`http://`、`https://`）或本機應用程式安全協定網址（例如 `steam://rungameid/...`、`discord://...` 等，同時封鎖 `javascript:`、`file:`、`data:` 等危險協定）。
   - **`folder`**：以檔案總管開啟指定的本機資料夾。
+- 系統監測與選配 GPU 支援：
+  - 透過 `psutil`（已列於 `pc-agent/requirements.txt`）每秒採集整體 CPU、記憶體、網路上傳／下載速率與系統運行時間，僅在有已驗證手機連線時推播。
+  - 若電腦裝有 NVIDIA 顯卡且系統 `PATH` 可執行 `nvidia-smi`，會自動附帶 GPU 名稱、使用率、VRAM 用量與 GPU 溫度；若無 NVIDIA 顯卡或 `nvidia-smi` 不存在，會靜默省略 GPU 欄位且不報錯。
+  - 本機 AI Session 狀態（`ai_sessions`）採純唯讀／程序與狀態偵測模式每 5 秒推播，僅傳送去敏後的代理名稱、簡短工作區名稱（basename）、狀態與最後活動時間，絕不讀取或傳輸提示詞、對話內容、API 金鑰或完整本機路徑，亦不顯示雲端額度／重置時間（不逆向雲端 API）；目前實測僅 Codex 穩定偵測得到，Claude 與 Antigravity 偵測待後續補強。
 - 需要新增或調整按鈕時，直接開啟本機網頁編輯器 **`http://localhost:8765/admin`** 即可圖形化編輯並即時同步手機，不需手動改 YAML 或重啟服務。
 
 > 注意：`pc-agent/config.yaml` 與自動產生的 `pc-agent/backups/` 備份目錄皆已列入 `.gitignore`，請勿手動強制提交到 Git。
@@ -154,7 +168,7 @@ http://localhost:8765/admin
 - **Flutter SDK** 與 **Android SDK**（請先執行 `flutter doctor` 確認 Android 工具鏈與授權條款均正常）
 - 一台與電腦連上**同一個 Wi-Fi 區網**的 Android 手機（開啟「開發人員選項」與「USB 偵錯」）
 
-> **已內建 Android 骨架與原生橋接**：`app/android/` 已包含完整 Android 專案骨架與 `MainActivity.kt`（實作 `desk_console/device_control` MethodChannel，提供橫放感測器鎖定、全螢幕沉浸模式與前景常亮 `FLAG_KEEP_SCREEN_ON`），無需重新執行 `flutter create` 即可直接建置或執行。若您日後想以自訂 `--org` 重新產生 Android 骨架，可參考 [app/android_reference/README.md](app/android_reference/README.md)。
+> **已內建 Android 骨架與原生橋接**：`app/android/` 已包含完整 Android 專案骨架與 `MainActivity.kt`（實作 `desk_console/device_control` MethodChannel，提供橫放感測器鎖定、全螢幕沉浸模式、前景常亮 `FLAG_KEEP_SCREEN_ON`、電池電量查詢 `getBatteryStatus` 與夜間調暗 `setNightDim`），無需重新執行 `flutter create` 即可直接建置或執行。若您日後想以自訂 `--org` 重新產生 Android 骨架，可參考 [app/android_reference/README.md](app/android_reference/README.md)。
 
 #### 1. 安裝套件、靜態檢查、測試與建置／執行
 
@@ -191,7 +205,10 @@ flutter build apk --debug
 3. 點選儲存後 App 即會自動連線：
    - **設定保存**：IP／Port 透過 `shared_preferences` 保存，Token 透過 `flutter_secure_storage` 加密保存，重開 App 無須重複填寫。
    - **斷線自動重連**：電腦重啟或 Wi-Fi 暫時中斷時，App 會自動以指數退避（最長間隔 30 秒）重試連線，恢復連線後自動同步最新按鈕與主題。
-4. 狀態列顯示為「已連線」後，畫面會載入電腦端設定的深色玻璃擬態 4×3 快速啟動按鈕；點按按鈕即可即時收到執行結果回饋，並具備 1 秒防誤觸保護。
+4. 狀態列顯示為「已連線」後，畫面支援三頁 `PageView` 左右滑動與底部指示點切換：
+   - **第 1 頁（快速啟動）**：深色玻璃擬態（零 `BackdropFilter`）4×3 按鈕格；點按按鈕即時收到執行回饋並具備 1 秒防誤觸保護。
+   - **第 2 頁（數據監測）**：每秒更新 CPU／記憶體／網路速率／系統運行時間與 60 秒 sparkline 走勢圖，偵測到 NVIDIA 顯卡時自動顯示 GPU 與溫度卡片，並於下方顯示本機唯讀 AI Session 狀態小卡（純唯讀，不提供 Allow／Deny 批核）。
+   - **第 3 頁（時鐘與狀態）**：大型數位時鐘、日期、電腦連線狀態，以及手機即時電量與充電狀態；夜間調暗模式可於設定頁手動切換並自動持久化。
 
 #### 3. Funtouch OS（與其他 Android 系統）電池白名單提醒
 
@@ -205,7 +222,7 @@ flutter build apk --debug
 
 ## 通訊協定
 
-完整的 WebSocket + JSON 與本機管理 API 協定規格（Protocol v0.3，包含 `hello`、`welcome`、`buttons_updated`、`theme`、`action`、`action_result`、`ping`／`pong`、錯誤碼、`/api/buttons`、`/api/browse` 與 M2 預留的 `metrics`）請參閱 [shared/protocol.md](shared/protocol.md)。歡迎社群依此協定開發其他平台的客戶端或電腦端代理程式。
+完整的 WebSocket + JSON 與本機管理 API 協定規格（Protocol v0.4，包含 `hello`、`welcome`、`buttons_updated`、`theme`、`action`、`action_result`、`ping`／`pong`、`metrics`、`ai_sessions`、錯誤碼、`/api/buttons` 與 `/api/browse`）請參閱 [shared/protocol.md](shared/protocol.md)。歡迎社群依此協定開發其他平台的客戶端或電腦端代理程式。
 
 ---
 

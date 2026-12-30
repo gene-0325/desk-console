@@ -3,26 +3,42 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:desk_console/models/protocol_messages.dart';
+import 'package:desk_console/services/device_control_service.dart';
 import 'package:desk_console/services/ws_client.dart';
+import 'package:desk_console/ui/screens/clock_status_page.dart';
+import 'package:desk_console/ui/screens/metrics_page.dart';
 import 'package:desk_console/ui/screens/settings_screen.dart';
 import 'package:desk_console/ui/widgets/action_button_tile.dart';
 import 'package:desk_console/ui/widgets/glass_surface.dart';
 import 'package:desk_console/utils/color_utils.dart';
 
-/// Main M0 + M1 + M1.5 landscape console screen styled with zero-blur Dark
-/// Glassmorphism (`dark_glass`), featuring a floating frosted status bar,
-/// long-press & button access to Settings, and a live-synced 4×3 (12-slot) grid.
+/// Main M0–M3 landscape console screen styled with zero-blur Dark Glassmorphism
+/// (`dark_glass`), featuring:
+/// - Shared compact dark-glass top status bar (status dot, page title, night
+///   dim badge, settings button, and long-press anywhere to open Settings)
+/// - 3-page swipeable [PageView]: Quick Launch (4×3) / Metrics / Clock & Status
+/// - Compact tappable bottom page indicator
 class ConsoleScreen extends StatefulWidget {
   const ConsoleScreen({
     super.key,
     required this.controller,
+    this.deviceControlService,
+    this.clockNow,
   });
 
   final DeskConsoleController controller;
+  final DeviceControlService? deviceControlService;
+  final DateTime Function()? clockNow;
 
   static const Color connectedColor = Color(0xFF22C55E);
   static const Color connectingColor = Color(0xFFF59E0B);
   static const Color disconnectedColor = Color(0xFFEF4444);
+
+  static const List<String> pageTitles = <String>[
+    '快速啟動',
+    '數據監測',
+    '時鐘與狀態',
+  ];
 
   @override
   State<ConsoleScreen> createState() => _ConsoleScreenState();
@@ -34,11 +50,18 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
   static const int _gridSlotCount = _gridColumns * _gridRows;
   static const double _gridSpacing = 10;
 
+  late final DeviceControlService _deviceControlService;
+  late final PageController _pageController;
+  int _currentPage = 0;
+
   StreamSubscription<ActionFeedbackEvent>? _feedbackSub;
 
   @override
   void initState() {
     super.initState();
+    _deviceControlService =
+        widget.deviceControlService ?? DeviceControlService();
+    _pageController = PageController();
     _subscribeFeedback();
   }
 
@@ -118,9 +141,21 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
     );
   }
 
+  void _jumpToPage(int index) {
+    if (!_pageController.hasClients) {
+      return;
+    }
+    _pageController.animateToPage(
+      index,
+      duration: const Duration(milliseconds: 240),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
   @override
   void dispose() {
     _feedbackSub?.cancel();
+    _pageController.dispose();
     super.dispose();
   }
 
@@ -145,14 +180,41 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
               accentColor: accentColor,
               child: SafeArea(
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
                   child: Column(
                     children: <Widget>[
                       _buildStatusBar(context, accentColor),
-                      const SizedBox(height: 10),
+                      const SizedBox(height: 8),
                       Expanded(
-                        child: _buildMainContent(context, accentColor),
+                        child: PageView(
+                          key: const Key('console_page_view'),
+                          controller: _pageController,
+                          onPageChanged: (int index) {
+                            if (_currentPage != index) {
+                              setState(() {
+                                _currentPage = index;
+                              });
+                            }
+                          },
+                          children: <Widget>[
+                            _buildQuickLaunchPage(context, accentColor),
+                            MetricsPage(
+                              controller: widget.controller,
+                              accentColor: accentColor,
+                              onOpenSettings: _openSettings,
+                              nowProvider: widget.clockNow,
+                            ),
+                            ClockStatusPage(
+                              controller: widget.controller,
+                              deviceControlService: _deviceControlService,
+                              accentColor: accentColor,
+                              nowProvider: widget.clockNow,
+                            ),
+                          ],
+                        ),
                       ),
+                      const SizedBox(height: 6),
+                      _buildPageIndicator(accentColor),
                     ],
                   ),
                 ),
@@ -169,6 +231,7 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
     final state = controller.connectionState;
     final statusColor = _statusDotColor(state);
     final statusLabel = _statusText(controller);
+    final pageTitle = ConsoleScreen.pageTitles[_currentPage];
     final endpoint = controller.config?.displayEndpoint;
     final showRetry = controller.hasConfig &&
         (state == ConsoleConnectionState.authFailed ||
@@ -176,7 +239,7 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
 
     return Container(
       key: const Key('console_status_bar'),
-      height: 42,
+      height: 40,
       padding: const EdgeInsets.symmetric(horizontal: 14),
       decoration: DarkGlassPalette.cardDecoration(
         accentColor: accentColor,
@@ -212,6 +275,21 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
               letterSpacing: 0.2,
             ),
           ),
+          Container(
+            width: 1,
+            height: 14,
+            margin: const EdgeInsets.symmetric(horizontal: 10),
+            color: ColorUtils.withAlphaFactor(Colors.white, 0.16),
+          ),
+          Text(
+            pageTitle,
+            key: const Key('console_page_title'),
+            style: TextStyle(
+              color: accentColor,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
           if (endpoint != null && endpoint.isNotEmpty) ...<Widget>[
             const SizedBox(width: 10),
             Expanded(
@@ -220,13 +298,26 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  color: ColorUtils.withAlphaFactor(Colors.white, 0.56),
-                  fontSize: 12,
+                  color: ColorUtils.withAlphaFactor(Colors.white, 0.48),
+                  fontSize: 11.5,
                 ),
               ),
             ),
           ] else
             const Spacer(),
+          if (controller.nightDimEnabled)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: Tooltip(
+                message: '夜間調暗已啟用',
+                child: Icon(
+                  Icons.dark_mode_rounded,
+                  key: const Key('night_dim_status_badge'),
+                  size: 16,
+                  color: accentColor,
+                ),
+              ),
+            ),
           if (showRetry)
             IconButton(
               key: const Key('retry_connection_button'),
@@ -235,7 +326,7 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
               tooltip: '重新連線',
               visualDensity: VisualDensity.compact,
               padding: EdgeInsets.zero,
-              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
               onPressed: controller.retryNow,
             ),
           IconButton(
@@ -245,7 +336,7 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
             tooltip: '設定',
             visualDensity: VisualDensity.compact,
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
             onPressed: _openSettings,
           ),
         ],
@@ -253,7 +344,53 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
     );
   }
 
-  Widget _buildMainContent(BuildContext context, Color accentColor) {
+  Widget _buildPageIndicator(Color accentColor) {
+    return SizedBox(
+      key: const Key('console_page_indicator'),
+      height: 18,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: List<Widget>.generate(ConsoleScreen.pageTitles.length, (
+          int index,
+        ) {
+          final isActive = index == _currentPage;
+          return GestureDetector(
+            key: Key('page_indicator_$index'),
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _jumpToPage(index),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+                width: isActive ? 24 : 8,
+                height: 7,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(999),
+                  color: isActive
+                      ? accentColor
+                      : ColorUtils.withAlphaFactor(Colors.white, 0.24),
+                  boxShadow: isActive
+                      ? <BoxShadow>[
+                          BoxShadow(
+                            color: ColorUtils.withAlphaFactor(
+                              accentColor,
+                              0.65,
+                            ),
+                            blurRadius: 8,
+                          ),
+                        ]
+                      : null,
+                ),
+              ),
+            ),
+          );
+        }),
+      ),
+    );
+  }
+
+  Widget _buildQuickLaunchPage(BuildContext context, Color accentColor) {
     final controller = widget.controller;
 
     if (!controller.hasConfig) {

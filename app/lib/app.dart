@@ -7,24 +7,29 @@ import 'package:desk_console/ui/screens/console_screen.dart';
 import 'package:desk_console/ui/widgets/glass_surface.dart';
 import 'package:desk_console/utils/color_utils.dart';
 
-/// Root Flutter widget for Desk Console (M0 + M1 + M1.5).
+/// Root Flutter widget for Desk Console (M0–M3 / Protocol v0.4).
 ///
 /// Manages lifecycle resume hooks (`WidgetsBindingObserver`) so landscape lock,
-/// immersive sticky fullscreen, and wakelock are re-applied whenever the app
-/// returns to the foreground, and keeps the dark-glass accent theme synced.
+/// immersive sticky fullscreen, wakelock, and night dim mode are re-applied on
+/// foreground resume, and renders a zero-blur top-level Night Dim veil over
+/// all routes when enabled.
 class DeskConsoleApp extends StatefulWidget {
   const DeskConsoleApp({
     super.key,
     this.controller,
     this.deviceControlService,
     this.settingsStorage,
+    this.clockNow,
     this.autoInitialize = true,
   });
 
   final DeskConsoleController? controller;
   final DeviceControlService? deviceControlService;
   final SettingsStorage? settingsStorage;
+  final DateTime Function()? clockNow;
   final bool autoInitialize;
+
+  static const double nightDimOverlayOpacity = 0.38;
 
   @override
   State<DeskConsoleApp> createState() => _DeskConsoleAppState();
@@ -48,6 +53,7 @@ class _DeskConsoleAppState extends State<DeskConsoleApp>
     } else {
       _controller = DeskConsoleController(
         settingsStorage: widget.settingsStorage ?? DeviceSettingsStorage(),
+        deviceControlService: _deviceControl,
       );
       _ownsController = true;
     }
@@ -107,7 +113,30 @@ class _DeskConsoleAppState extends State<DeskConsoleApp>
               ),
             ),
           ),
-          home: ConsoleScreen(controller: _controller),
+          builder: (BuildContext context, Widget? child) {
+            return Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                if (child != null) child,
+                IgnorePointer(
+                  child: AnimatedOpacity(
+                    key: const Key('night_dim_overlay'),
+                    opacity: _controller.nightDimEnabled
+                        ? DeskConsoleApp.nightDimOverlayOpacity
+                        : 0.0,
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOut,
+                    child: const ColoredBox(color: Colors.black),
+                  ),
+                ),
+              ],
+            );
+          },
+          home: ConsoleScreen(
+            controller: _controller,
+            deviceControlService: _deviceControl,
+            clockNow: widget.clockNow,
+          ),
         );
       },
     );

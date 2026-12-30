@@ -1,6 +1,6 @@
-# desk-console 通訊協定規格（Protocol v0.3）
+# desk-console 通訊協定規格（Protocol v0.4）
 
-> 狀態：正式實作規範（對應 M0＋M1＋M1.5，向下相容 v0.2，並保留 M2 欄位）
+> 狀態：正式實作規範（對應 M0＋M1＋M1.5＋M2，向下相容 v0.2 與 v0.3）
 > 適用對象：`pc-agent/`（Windows Python 服務）、`app/`（Flutter 手機端）、`admin/`（電腦端編輯器介面）與社群第三方相容實作
 
 本文件定義 `desk-console` 手機端（Client）與電腦端服務（Server / `pc-agent`）之間的區網 WebSocket 通訊協定，以及 M1.5 新增之**僅限本機（localhost-only）**管理 HTTP API。核心原則為**「手機只負責顯示與觸控，電腦端負責執行白名單動作與讀取系統數據」**——手機端永遠不傳送可執行檔路徑、系統指令、命令列參數或網址。
@@ -20,12 +20,12 @@
 
 ### 向前與向下相容原則
 
-- **v0.3 向下相容 v0.2**：
-  - `hello.protocol_version` 為 `"0.2"` 或省略時，Server 仍允許連線並正常運作。
+- **v0.4 向下相容 v0.2 與 v0.3**：
+  - `hello.protocol_version` 為 `"0.2"`、`"0.3"` 或省略時，Server 仍允許連線並正常運作。
   - `welcome.theme` 與 `buttons_updated.theme` 為選配欄位；若未提供，Client 套用內建預設主題（`style: "dark_glass"`, `accent: "#38BDF8"`）。
-  - 舊版 v0.2 Client 若未實作 `buttons_updated`，應依向前相容原則安全忽略，不可中斷連線。
+  - 舊版 v0.2／v0.3 Client 若未實作 `buttons_updated`、`metrics` 或 `ai_sessions`，應依向前相容原則安全忽略，不可中斷連線。
 - 接收端遇到未定義的額外欄位時應忽略，不可因此崩潰。
-- Client 若收到尚未實作的訊息 `type`（例如 M2 的 `metrics`），應安全忽略而不中斷連線。
+- Client 若收到尚未實作的訊息 `type`，應安全忽略而不中斷連線。
 
 ---
 
@@ -51,6 +51,9 @@ Client (Flutter App)                      Server (pc-agent)                 Admi
         │                                         │    (驗證 → 備份 → 原子寫檔)          │
         │◄── buttons_updated { buttons, theme } ──┤─── 200 OK { notified_clients } ───►│
         │    (不重連即時重繪 4×3 與主題)           │                                    │
+        │                                         │                                    │
+        │◄── metrics { cpu, memory, net, gpu? } ──┤ (每秒推送；僅在有連線客戶端時)       │
+        │◄── ai_sessions { sessions, note? } ─────┤ (每 5 秒或狀態變更推送；純唯讀)      │
         │                                         │                                    │
         ├──── ping { timestamp } (每 15 秒) ──────►│                                    │
         │◄─── pong { timestamp } ─────────────────┤ (逾時 10 秒 → 斷線並指數退避重連)      │
@@ -90,8 +93,8 @@ Client 在連線建立後應**立即**發送 `hello` 進行身分驗證：
 {
   "type": "hello",
   "token": "<pairing-token>",
-  "app_version": "0.2.0",
-  "protocol_version": "0.3"
+  "app_version": "0.3.0",
+  "protocol_version": "0.4"
 }
 ```
 
@@ -99,8 +102,8 @@ Client 在連線建立後應**立即**發送 `hello` 進行身分驗證：
 |---|---|---|---|
 | `type` | string | 是 | 固定為 `"hello"` |
 | `token` | string | 是 | 與電腦端 `config.yaml` 中 `server.token` 相符的配對 token |
-| `app_version` | string | 是 | Client App 版本字串（例如 `"0.2.0"`） |
-| `protocol_version` | string | 否（接收端預設 `"0.2"`） | Client 支援的協定版本，v0.3 實作建議明確填寫 `"0.3"` |
+| `app_version` | string | 是 | Client App 版本字串（例如 `"0.3.0"`） |
+| `protocol_version` | string | 否（接收端預設 `"0.2"`） | Client 支援的協定版本，v0.4 實作建議明確填寫 `"0.4"`（Server 仍相容 `"0.2"` 與 `"0.3"`） |
 
 ### 4.3 Token 驗證規則
 
@@ -120,8 +123,8 @@ Client 在連線建立後應**立即**發送 `hello` 進行身分驗證：
 {
   "type": "welcome",
   "ok": true,
-  "server_version": "0.2.0",
-  "protocol_version": "0.3",
+  "server_version": "0.3.0",
+  "protocol_version": "0.4",
   "buttons": [
     {
       "id": "browser",
@@ -141,8 +144,8 @@ Client 在連線建立後應**立即**發送 `hello` 進行身分驗證：
 |---|---|---|---|
 | `type` | string | 是 | 固定為 `"welcome"` |
 | `ok` | boolean | 是 | 固定為 `true` |
-| `server_version` | string | 是 | Server 版本字串（例如 `"0.2.0"`） |
-| `protocol_version` | string | 是 | Server 使用的協定版本（`"0.3"`） |
+| `server_version` | string | 是 | Server 版本字串（例如 `"0.3.0"`） |
+| `protocol_version` | string | 是 | Server 使用的協定版本（`"0.4"`） |
 | `buttons` | array | 是 | 按鈕顯示清單；順序即為 App 顯示順序（可為空陣列 `[]`） |
 | `theme` | object | 否 | 選配主題物件（見第 3 節）；省略時 Client 採用預設 `dark_glass` / `#38BDF8` |
 
@@ -510,17 +513,17 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
 
 ---
 
-## 10. M2 保留訊息：`metrics`（尚未實作）
+## 10. 即時系統監測：`metrics`（Server → Client — M2 / v0.4 正式啟用）
 
-> **M2 — Reserved / Not implemented in M0–M1.5**
-> 本節僅為 M2（即時數據監測）預留協定格式。**M0–M1.5 階段的 `pc-agent` 不會發送 `metrics` 訊息**，且手機端不需顯示監測頁面。
+> **Active in M2 (Protocol v0.4)**
+> 只要目前有**至少 1 個已通過驗證的 WebSocket Client 連線**，`pc-agent` 即每 **1 秒**主動推播一次 `metrics` 訊息；無任何已驗證連線時應暫停推播（以節省系統資源）。
 
-未來 M2 啟用後，Server 將每秒向已驗證的 Client 推送一次 `metrics`（Server → Client）：
+### 10.1 訊息格式
 
 ```json
 {
   "type": "metrics",
-  "timestamp": 1735452000000,
+  "timestamp": 1735539600000,
   "cpu_percent": 24.5,
   "memory_percent": 58.2,
   "memory_used_bytes": 9998696448,
@@ -529,22 +532,24 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
   "net_download_bps": 1480000,
   "uptime_seconds": 86420,
   "gpu": {
+    "name": "NVIDIA GeForce RTX 4060",
     "utilization_percent": 18.0,
     "vram_used_bytes": 2147483648,
     "vram_total_bytes": 8589934592,
     "temperature_c": 46.0
   },
   "temperatures": {
-    "cpu_c": 52.0,
     "gpu_c": 46.0
   }
 }
 ```
 
-| 欄位 | 型別 | 必填（M2） | 說明 |
+### 10.2 欄位定義
+
+| 欄位 | 型別 | 必填 | 說明 |
 |---|---|---|---|
 | `type` | string | 是 | 固定為 `"metrics"` |
-| `timestamp` | integer | 建議 | 採樣時間戳（Unix 毫秒） |
+| `timestamp` | integer | 是 | 採樣時間戳（Unix 毫秒） |
 | `cpu_percent` | number | 是 | 整體 CPU 使用率（`0.0`–`100.0`） |
 | `memory_percent` | number | 是 | 記憶體使用率（`0.0`–`100.0`） |
 | `memory_used_bytes` | integer | 是 | 已使用記憶體（Bytes） |
@@ -552,12 +557,83 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
 | `net_upload_bps` | integer / number | 是 | 網路上傳速率（Bytes/sec） |
 | `net_download_bps` | integer / number | 是 | 網路下載速率（Bytes/sec） |
 | `uptime_seconds` | integer | 是 | 系統開機累計秒數 |
-| `gpu` | object / null | 選配 | 顯卡資訊（無支援或讀不到時省略或為 `null`，Client 應隱藏欄位） |
-| `temperatures` | object / null | 選配 | 溫度資訊（讀不到時省略或為 `null`，Client 應隱藏欄位） |
+| `gpu` | object \| null | 否 | 選配 NVIDIA 顯卡資訊（透過 `nvidia-smi` 讀取）；若本機無 NVIDIA 顯卡、未安裝 `nvidia-smi` 或讀取失敗／逾時，**必須省略此欄位或設為 `null`，絕不可報錯或中斷推播**。Client 收到缺失或 `null` 時應平順隱藏 GPU 卡片。 |
+| `temperatures` | object \| null | 否 | 選配溫度資訊；M2 階段在取得 NVIDIA GPU 溫度時提供 `gpu_c`，`cpu_c` 維持選配／省略。若無任何可用溫度讀數，可省略或設為 `null`，Client 應平順隱藏溫度項目。 |
+
+#### `gpu` 選配物件欄位
+
+| 欄位 | 型別 | 必填（當 `gpu` 存在時） | 說明 |
+|---|---|---|---|
+| `name` | string | 否 | 顯卡型號名稱（例如 `"NVIDIA GeForce RTX 4060"`） |
+| `utilization_percent` | number | 是 | GPU 運算使用率（`0.0`–`100.0`） |
+| `vram_used_bytes` | integer | 是 | 已使用顯存（Bytes） |
+| `vram_total_bytes` | integer | 是 | 總顯存容量（Bytes） |
+| `temperature_c` | number \| null | 否 | GPU 核心溫度（攝氏 °C） |
+
+#### `temperatures` 選配物件欄位
+
+| 欄位 | 型別 | 必填 | 說明 |
+|---|---|---|---|
+| `gpu_c` | number | 否 | GPU 溫度（攝氏 °C；由 `nvidia-smi` 取得時填寫） |
+| `cpu_c` | number | 否 | CPU 溫度（攝氏 °C；M2 維持選配／省略，保留供後續支援） |
 
 ---
 
-## 11. 安全規範（Security Rules）
+## 11. 本機 AI Agent 唯讀狀態：`ai_sessions`（Server → Client — Package C Read-Only Status, v0.4）
+
+> **Active in v0.4 — Strictly Read-Only（純唯讀監看）**
+> 本節定義本機 AI 開發代理（如 Antigravity、Codex、Claude Code，透過 Orca CLI 或本機檔案系統偵測）的**唯讀**執行狀態推播。
+> - **v0.4 嚴格限定為唯讀狀態顯示**：不包含任何 Allow／Deny 核准指令、不發送輸入至 Agent、不執行任何雲端 API 逆向工程。
+> - **推播頻率**：只要有至少 1 個已驗證 WebSocket Client 連線，`pc-agent` 每 **5 秒**（或於狀態變更時）推播一次 `ai_sessions`；若本機未安裝 Orca 或任何 AI Agent，應安全回傳空陣列 `"sessions": []` 而不報錯。
+
+### 11.1 訊息格式
+
+```json
+{
+  "type": "ai_sessions",
+  "timestamp": 1735539600000,
+  "sessions": [
+    {
+      "agent": "antigravity",
+      "workspace": "phone-desktop-control",
+      "state": "working",
+      "last_activity_at": "2026-12-30T06:10:00Z",
+      "source": "orca"
+    }
+  ],
+  "note": "Read-only local state; quota/reset time unavailable locally without cloud API."
+}
+```
+
+### 11.2 欄位定義
+
+| 欄位 | 型別 | 必填 | 說明 |
+|---|---|---|---|
+| `type` | string | 是 | 固定為 `"ai_sessions"` |
+| `timestamp` | integer | 是 | 採樣時間戳（Unix 毫秒） |
+| `sessions` | array | 是 | 目前偵測到的本機 AI Session 摘要清單（無資料或未安裝相關工具時為 `[]`） |
+| `note` | string | 否 | 選配說明文字（例如說明本機無法在無雲端 API 下取得額度／重置時間） |
+
+#### `sessions[]` 元素結構（僅限安全中繼資料）
+
+| 欄位 | 型別 | 必填 | 說明 |
+|---|---|---|---|
+| `agent` | string | 是 | 代理識別名稱（例如 `"antigravity"`、`"codex"`、`"claude"`） |
+| `workspace` | string | 是 | **僅限簡短工作區目錄名稱（basename）**，例如 `"phone-desktop-control"`；**嚴禁傳送完整本機路徑** |
+| `state` | string | 是 | 正規化狀態，限定為 `"working"`、`"idle"`、`"waiting"`、`"unknown"` 四種之一 |
+| `last_activity_at` | string \| integer \| null | 否 | 最後活動時間（建議 ISO-8601 UTC 字串如 `"2026-12-30T06:10:00Z"`，亦相容 Unix 毫秒整數；無法取得時省略或為 `null`） |
+| `source` | string | 是 | 本機資料來源標記（例如 `"orca"`、`"codex_local"`、`"claude_local"`、`"antigravity_local"`） |
+| `quota` | object \| null | 否 | 選配額度快照；**僅在可完全透過本機唯讀檔案安全取得（不進行任何雲端 API 逆向工程）時填入**，否則省略或為 `null`。若提供，僅可包含數值型安全欄位（如 `used_percent`、`window_minutes`、`resets_at`）。 |
+
+### 11.3 `ai_sessions` 隱私與安全強制規範
+
+- **嚴禁外洩敏感內容**：`ai_sessions` 透過區網 WebSocket 傳送時，**絕對不可**包含原始提示詞（prompt）、對話紀錄（chat transcripts）、助理回覆內容（assistant messages）、對話標題／預覽摘要、API 金鑰、OAuth／CSRF token、帳號電子郵件或任何包含使用者名稱之完整本機家目錄檔案路徑（例如 `C:\Users\...`）。
+- **僅限白名單安全欄位**：Server 採集器必須以顯式白名單投影輸出欄位（`agent`、短 `workspace` basename、`state`、`last_activity_at`、`source`，以及選配之純數值本機 `quota`）。
+- **純唯讀無控制面**：v0.4 協定不定義任何由 Client 發往 Server 的 AI Agent 操控或核准（Allow／Deny）訊息。
+
+---
+
+## 12. 安全規範（Security Rules）
 
 1. **僅限區網（LAN Only）**：WebSocket 服務採用明文 `ws://`，僅設計用於受信任的家庭／辦公室私人區域網路。**嚴禁設定路由器 Port Forwarding 將 Port 8765 暴露至公開網際網路。**
 2. **遠端存取方案**：日後若有跨網遠端控制需求，應透過 **Tailscale** 等點對點加密私人網路連線，不變更本協定格式。
@@ -565,3 +641,4 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
 4. **白名單隔離**：Client 只能傳送 `action_id`，Server 僅依本機 `config.yaml` 白名單執行有限類型動作（`launch`、`url`、`folder`），杜絕任意指令執行風險。
 5. **最小資訊揭露**：`welcome.buttons` 與 `buttons_updated.buttons` 僅下發顯示所需的 `id`、`label`、`icon`、`color`，不外洩電腦端檔案系統路徑、命令列參數或目標網址。
 6. **管理介面僅限本機**：`/admin` 與 `/api/*` 具備修改白名單與瀏覽本機檔案能力，必須強制限制僅允許 loopback（`localhost` / `127.0.0.1` / `::1`）連入，區網其他裝置一律回傳 HTTP `403`。
+7. **AI Session 嚴格唯讀與去敏**：`ai_sessions` 僅透過本機唯讀來源彙整狀態，絕不執行雲端 API 逆向工程，且嚴禁傳輸原始 prompt、對話內容、API 金鑰、token 或完整本機家目錄路徑。

@@ -8,6 +8,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:desk_console/models/connection_config.dart';
 import 'package:desk_console/models/protocol_messages.dart';
 import 'package:desk_console/services/action_throttle.dart';
+import 'package:desk_console/services/device_control_service.dart';
 import 'package:desk_console/services/reconnect_policy.dart';
 import 'package:desk_console/services/settings_storage.dart';
 
@@ -68,6 +69,7 @@ class _PendingAction {
 class DeskConsoleController extends ChangeNotifier {
   DeskConsoleController({
     required SettingsStorage settingsStorage,
+    DeviceControlService? deviceControlService,
     WebSocketChannelFactory? channelFactory,
     ReconnectPolicy reconnectPolicy = const ReconnectPolicy(),
     ActionThrottle? actionThrottle,
@@ -79,6 +81,7 @@ class DeskConsoleController extends ChangeNotifier {
     this.actionTimeout = const Duration(seconds: 8),
     this.buttonFeedbackDuration = const Duration(seconds: 1),
   })  : _settingsStorage = settingsStorage,
+        _deviceControlService = deviceControlService,
         _channelFactory = channelFactory ?? WebSocketChannel.connect,
         _reconnectPolicy = reconnectPolicy,
         _actionThrottle = actionThrottle ?? ActionThrottle(now: now),
@@ -86,8 +89,10 @@ class DeskConsoleController extends ChangeNotifier {
         _now = now ?? DateTime.now;
 
   static const Uuid _defaultUuid = Uuid();
+  static const int maxMetricsHistoryLength = 60;
 
   final SettingsStorage _settingsStorage;
+  final DeviceControlService? _deviceControlService;
   final WebSocketChannelFactory _channelFactory;
   final ReconnectPolicy _reconnectPolicy;
   final ActionThrottle _actionThrottle;
@@ -112,6 +117,13 @@ class DeskConsoleController extends ChangeNotifier {
   ConsoleConnectionState _connectionState = ConsoleConnectionState.disconnected;
   List<ConsoleButton> _buttons = const <ConsoleButton>[];
   ConsoleThemeConfig _theme = ConsoleThemeConfig.defaults;
+  SystemMetrics? _latestMetrics;
+  final List<double> _cpuHistory = <double>[];
+  final List<double> _netDownHistory = <double>[];
+  final List<double> _netUpHistory = <double>[];
+  List<AiSessionInfo> _aiSessions = const <AiSessionInfo>[];
+  String? _aiSessionsNote;
+  bool _nightDimEnabled = false;
   String? _serverVersion;
   String? _authErrorMessage;
   String? _lastErrorMessage;
@@ -141,6 +153,14 @@ class DeskConsoleController extends ChangeNotifier {
   bool get isConnected => _connectionState == ConsoleConnectionState.connected;
   List<ConsoleButton> get buttons => _buttons;
   ConsoleThemeConfig get theme => _theme;
+  SystemMetrics? get latestMetrics => _latestMetrics;
+  List<double> get cpuHistory => List<double>.unmodifiable(_cpuHistory);
+  List<double> get netDownHistory => List<double>.unmodifiable(_netDownHistory);
+  List<double> get netUpHistory => List<double>.unmodifiable(_netUpHistory);
+  List<AiSessionInfo> get aiSessions =>
+      List<AiSessionInfo>.unmodifiable(_aiSessions);
+  String? get aiSessionsNote => _aiSessionsNote;
+  bool get nightDimEnabled => _nightDimEnabled;
   String? get serverVersion => _serverVersion;
   String? get authErrorMessage => _authErrorMessage;
   String? get lastErrorMessage => _lastErrorMessage;
@@ -152,11 +172,25 @@ class DeskConsoleController extends ChangeNotifier {
     return _buttonStates[actionId] ?? ActionButtonVisualState.idle;
   }
 
-  /// Loads persisted settings and connects automatically if valid.
+  /// Loads persisted settings (connection & night dim preference) and connects
+  /// automatically if connection config is valid.
   Future<void> initialize() async {
     if (_disposed) {
       return;
     }
+    try {
+      final storedNightDim = await _settingsStorage.loadNightDimEnabled();
+      if (_disposed) {
+        return;
+      }
+      _nightDimEnabled = storedNightDim;
+      if (storedNightDim) {
+        await _deviceControlService?.setNightDim(true);
+      }
+    } catch (_) {
+      // Keep default bright mode if reading night dim preference fails.
+    }
+
     try {
       final loaded = await _settingsStorage.load();
       if (_disposed) {
@@ -175,6 +209,23 @@ class DeskConsoleController extends ChangeNotifier {
       _initialized = true;
       _lastErrorMessage = '讀取設定失敗：$error';
       _notifySafely();
+    }
+  }
+
+  /// Toggles Night Dim mode, applies native window brightness via
+  /// [DeviceControlService], and persists the preference.
+  Future<void> setNightDimEnabled(
+    bool enabled, {
+    bool persist = true,
+  }) async {
+    if (_disposed) {
+      return;
+    }
+    _nightDimEnabled = enabled;
+    _notifySafely();
+    await _deviceControlService?.setNightDim(enabled);
+    if (persist && !_disposed) {
+      await _settingsStorage.saveNightDimEnabled(enabled);
     }
   }
 
@@ -200,6 +251,12 @@ class DeskConsoleController extends ChangeNotifier {
     if (endpointChanged) {
       _buttons = const <ConsoleButton>[];
       _theme = ConsoleThemeConfig.defaults;
+      _latestMetrics = null;
+      _cpuHistory.clear();
+      _netDownHistory.clear();
+      _netUpHistory.clear();
+      _aiSessions = const <AiSessionInfo>[];
+      _aiSessionsNote = null;
       _clearAllButtonStates();
     }
     connect();
@@ -437,6 +494,10 @@ class DeskConsoleController extends ChangeNotifier {
         _handleWelcome(parsed, generation);
       case ButtonsUpdatedMessage():
         _handleButtonsUpdated(parsed);
+      case SystemMetrics():
+        _handleMetrics(parsed);
+      case AiSessionsMessage():
+        _handleAiSessions(parsed);
       case ActionResultMessage():
         _handleActionResult(parsed);
       case PingMessage():
@@ -444,7 +505,7 @@ class DeskConsoleController extends ChangeNotifier {
       case PongMessage():
         _handlePong(parsed);
       case UnknownProtocolMessage():
-        // Forward-compatibility (e.g., future M2 `metrics`): safely ignore.
+        // Forward-compatibility: safely ignore unrecognized future types.
         break;
       case HelloMessage():
       case ActionMessage():
@@ -485,6 +546,40 @@ class DeskConsoleController extends ChangeNotifier {
       _theme = message.theme!;
     }
     _pruneStaleButtonState(message.buttons);
+    _notifySafely();
+  }
+
+  /// Updates live 1Hz telemetry and appends samples to the 60-sample rolling
+  /// sparkline histories without interrupting buttons or heartbeat.
+  void _handleMetrics(SystemMetrics metrics) {
+    _latestMetrics = metrics;
+    _appendRollingSample(
+      _cpuHistory,
+      metrics.cpuPercent.clamp(0.0, 100.0).toDouble(),
+    );
+    _appendRollingSample(
+      _netDownHistory,
+      metrics.netDownloadBps < 0 ? 0.0 : metrics.netDownloadBps,
+    );
+    _appendRollingSample(
+      _netUpHistory,
+      metrics.netUploadBps < 0 ? 0.0 : metrics.netUploadBps,
+    );
+    _notifySafely();
+  }
+
+  void _appendRollingSample(List<double> history, double value) {
+    history.add(value);
+    if (history.length > maxMetricsHistoryLength) {
+      history.removeRange(0, history.length - maxMetricsHistoryLength);
+    }
+  }
+
+  /// Applies a read-only Package C `ai_sessions` snapshot in place without
+  /// disturbing buttons, metrics, or the active WebSocket session.
+  void _handleAiSessions(AiSessionsMessage message) {
+    _aiSessions = message.sessions;
+    _aiSessionsNote = message.note;
     _notifySafely();
   }
 
