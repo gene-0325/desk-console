@@ -6,6 +6,7 @@ import 'package:desk_console/services/action_throttle.dart';
 import 'package:desk_console/services/device_control_service.dart';
 import 'package:desk_console/services/reconnect_policy.dart';
 import 'package:desk_console/services/ws_client.dart';
+import 'package:desk_console/utils/approval_hash.dart';
 
 import 'test_helpers.dart';
 
@@ -67,7 +68,7 @@ void main() {
         'type': 'hello',
         'token': 'test-pairing-token',
         'app_version': '0.1.0',
-        'protocol_version': '0.7',
+        'protocol_version': '0.8',
       });
 
       channel.serverSend(<String, Object?>{
@@ -975,6 +976,184 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 110));
       expect(controller.isAgyUsageRefreshing, isFalse);
       expect(controller.agyRefreshErrorMessage, contains('逾時'));
+    });
+
+    test(
+        'deduplicates approval_request queue, enforces hash/expiry locks, handles approval_result & approval_resolved, disconnect fail-closed, and 5s timeout',
+        () async {
+      var reqCounter = 0;
+      final fakeNow = DateTime.utc(2026, 12, 31, 12, 0, 0);
+      final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+      late FakeWebSocketChannel channel;
+
+      Map<String, Object?> makeApproval({
+        required String ref,
+        String title = 'Run command',
+        String fullContent = 'echo ok',
+        String? overrideHash,
+        Duration ttl = const Duration(seconds: 60),
+      }) {
+        final sha = overrideHash ??
+            ApprovalHash.computeContentSha256(
+              source: 'orca_worker',
+              agent: 'antigravity',
+              sessionLabel: 'desk-console',
+              kind: 'command',
+              title: title,
+              fullContent: fullContent,
+            );
+        return <String, Object?>{
+          'type': 'approval_request',
+          'approval_ref': ref,
+          'source': 'orca_worker',
+          'agent': 'antigravity',
+          'session_label': 'desk-console',
+          'kind': 'command',
+          'title': title,
+          'full_content': fullContent,
+          'content_complete': true,
+          'content_sha256': sha,
+          'allowed_actions': <String>['deny'],
+          'created_at': fakeNow.toIso8601String(),
+          'expires_at': fakeNow.add(ttl).toIso8601String(),
+          'server_now': fakeNow.toIso8601String(),
+        };
+      }
+
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        requestIdGenerator: () => 'appr-req-${++reqCounter}',
+        now: () => fakeNow,
+        approvalDecisionTimeout: const Duration(milliseconds: 60),
+        approvalTickInterval: const Duration(milliseconds: 25),
+        reconnectPolicy: const ReconnectPolicy(
+          initialDelay: Duration(seconds: 10),
+          maxDelay: Duration(seconds: 30),
+        ),
+        channelFactory: (Uri _) {
+          channel = FakeWebSocketChannel();
+          return channel;
+        },
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize();
+      await _pumpEventQueue();
+      channel.serverSend(<String, Object?>{
+        'type': 'welcome',
+        'ok': true,
+        'server_version': '0.8.0',
+        'protocol_version': '0.8',
+        'buttons': sampleButtons,
+      });
+      await _pumpEventQueue();
+
+      // 1. Queue deduplication by approval_ref.
+      channel.serverSend(makeApproval(ref: 'ref-1'));
+      channel.serverSend(makeApproval(ref: 'ref-1', title: 'Duplicate'));
+      channel.serverSend(makeApproval(ref: 'ref-tampered', overrideHash: '0' * 64));
+      await _pumpEventQueue();
+
+      expect(controller.approvalQueue, hasLength(2));
+      expect(controller.approvalQueue[0].approvalRef, 'ref-1');
+      expect(controller.approvalQueue[0].request.title, 'Run command');
+      expect(controller.approvalQueue[0].hashValid, isTrue);
+      expect(controller.approvalQueue[1].approvalRef, 'ref-tampered');
+      expect(controller.approvalQueue[1].hashValid, isFalse);
+
+      // 2. Tampered item cannot be denied (returns false & sends zero frames).
+      final sentBeforeTampered = channel.sentJsonMessages.length;
+      expect(controller.denyApproval('ref-tampered'), isFalse);
+      expect(channel.sentJsonMessages.length, sentBeforeTampered);
+
+      // 3. Valid item Deny transitions to sending, blocks double-tap, resolves on approval_result.
+      expect(controller.denyApproval('ref-1'), isTrue);
+      expect(controller.approvalQueue[0].status, ApprovalItemStatus.sending);
+      expect(controller.denyApproval('ref-1'), isFalse);
+      expect(channel.sentJsonMessages.last['type'], 'approval_decision');
+      expect(channel.sentJsonMessages.last['decision'], 'deny');
+      expect(channel.sentJsonMessages.last['approval_ref'], 'ref-1');
+
+      channel.serverSend(<String, Object?>{
+        'type': 'approval_result',
+        'request_id': 'appr-req-1',
+        'approval_ref': 'ref-1',
+        'ok': true,
+        'outcome': ApprovalOutcome.denied,
+        'message': 'Deny decision recorded and forwarded',
+      });
+      await _pumpEventQueue();
+      expect(controller.approvalQueue[0].status, ApprovalItemStatus.resolved);
+      expect(controller.approvalQueue[0].outcome, ApprovalOutcome.denied);
+      expect(controller.denyApproval('ref-1'), isFalse);
+
+      // Card stays in queue until user explicitly dismisses it.
+      expect(controller.dismissApproval('ref-1'), isTrue);
+      expect(controller.dismissApproval('ref-tampered'), isTrue);
+      expect(controller.approvalQueue, isEmpty);
+
+      // 4. In-flight timeout (5s in prod, 60ms here) transitions to unknownResult (never success).
+      channel.serverSend(makeApproval(ref: 'ref-timeout'));
+      await _pumpEventQueue();
+      expect(controller.denyApproval('ref-timeout'), isTrue);
+      expect(controller.approvalQueue.first.status, ApprovalItemStatus.sending);
+
+      await Future<void>.delayed(const Duration(milliseconds: 90));
+      expect(
+        controller.approvalQueue.first.status,
+        ApprovalItemStatus.unknownResult,
+      );
+      expect(
+        controller.approvalQueue.first.statusMessage,
+        '結果不明，請至電腦確認',
+      );
+      expect(controller.dismissApproval('ref-timeout'), isTrue);
+
+      // 5. approval_resolved marks item resolved and keeps it until dismissed.
+      channel.serverSend(makeApproval(ref: 'ref-ext'));
+      await _pumpEventQueue();
+      channel.serverSend(<String, Object?>{
+        'type': 'approval_resolved',
+        'approval_ref': 'ref-ext',
+        'outcome': ApprovalOutcome.alreadyResolved,
+        'resolved_at': fakeNow.toIso8601String(),
+        'message': 'Already handled on PC',
+      });
+      await _pumpEventQueue();
+      expect(controller.approvalQueue, hasLength(1));
+      expect(controller.approvalQueue.first.isResolved, isTrue);
+      expect(
+        controller.approvalQueue.first.outcome,
+        ApprovalOutcome.alreadyResolved,
+      );
+      expect(controller.denyApproval('ref-ext'), isFalse);
+      expect(controller.dismissApproval('ref-ext'), isTrue);
+
+      // 6. Disconnect fail-closed: keeps pending card visible and locks Deny immediately.
+      channel.serverSend(makeApproval(ref: 'ref-disc'));
+      await _pumpEventQueue();
+      expect(
+        controller.approvalQueue.first.canDeny(
+          isConnected: controller.isConnected,
+          now: fakeNow,
+        ),
+        isTrue,
+      );
+
+      await channel.serverClose(code: 1006, reason: 'Network drop');
+      await _pumpEventQueue();
+
+      expect(controller.isConnected, isFalse);
+      expect(controller.approvalQueue, hasLength(1));
+      expect(
+        controller.approvalQueue.first.canDeny(
+          isConnected: controller.isConnected,
+          now: fakeNow,
+        ),
+        isFalse,
+      );
+      expect(controller.denyApproval('ref-disc'), isFalse);
+      expect(controller.dismissApproval('ref-disc'), isTrue);
     });
   });
 }

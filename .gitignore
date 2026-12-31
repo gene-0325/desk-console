@@ -8,6 +8,8 @@ backups/
 pc-agent/backups/
 icons/
 pc-agent/icons/
+audit/
+pc-agent/audit/
 *.bak
 
 # Python artifacts

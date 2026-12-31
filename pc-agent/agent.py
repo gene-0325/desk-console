@@ -28,6 +28,14 @@ from fastapi.responses import FileResponse, RedirectResponse
 from actions import ActionExecutor, clean_path_target, validate_action_url
 from ai_sessions import AiSessionCollector
 from agy_usage import AgyUsageCache
+from approvals import (
+    ApprovalStore,
+    DEFAULT_AUDIT_LOG_PATH,
+    DEFAULT_TTL_SECONDS,
+    MAX_TTL_SECONDS,
+    MAX_WAIT_TIMEOUT_SECONDS,
+    MIN_TTL_SECONDS,
+)
 from icons import (
     MAX_ICON_BYTES,
     IconError,
@@ -46,7 +54,7 @@ ADMIN_DIR = (BASE_DIR.parent / "admin").resolve()
 ICONS_DIR = BASE_DIR / "icons"
 CONFIG_PATH = BASE_DIR / "config.yaml"
 EXAMPLE_PATH = BASE_DIR / "config.example.yaml"
-PROTOCOL_VERSION = "0.7"
+PROTOCOL_VERSION = "0.8"
 SERVER_VERSION = "0.2.0"
 
 DEFAULT_THEME: dict[str, str] = {
@@ -151,6 +159,72 @@ def _require_loopback_or_bearer(request: Request, expected_token: str) -> None:
             detail="Unauthorized",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
+def _require_relay_auth(request: Request, expected_relay_token: str) -> None:
+    """Enforce Layer 1 (loopback-only -> 403) and Layer 2 (relay_token constant-time -> 401)."""
+    if not local_only(request):
+        raise HTTPException(
+            status_code=403,
+            detail="Approvals relay API is only accessible from localhost",
+        )
+
+    provided = ""
+    if "x-relay-token" in request.headers:
+        provided = request.headers.get("x-relay-token", "").strip()
+    else:
+        auth_header = request.headers.get("authorization", "")
+        scheme, _, credential = auth_header.partition(" ")
+        if scheme.lower() == "bearer" and credential:
+            provided = credential.strip()
+
+    if (
+        not provided
+        or not expected_relay_token
+        or not hmac.compare_digest(provided, expected_relay_token)
+    ):
+        logger.warning("Unauthorized approvals relay API request")
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def _normalize_approvals_config(
+    raw_approvals: Any,
+    *,
+    generate_token: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    """Normalize config.yaml approvals section and optionally generate a missing relay_token."""
+    base = dict(raw_approvals) if isinstance(raw_approvals, dict) else {}
+    generated = False
+
+    raw_relay_token = base.get("relay_token")
+    if _is_valid_token(raw_relay_token):
+        relay_token = str(raw_relay_token).strip()
+    elif generate_token:
+        relay_token = secrets.token_urlsafe(32)
+        generated = True
+    else:
+        relay_token = ""
+
+    raw_ttl = base.get("ttl_seconds", DEFAULT_TTL_SECONDS)
+    if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
+        ttl_seconds = DEFAULT_TTL_SECONDS
+    elif raw_ttl < MIN_TTL_SECONDS or raw_ttl > MAX_TTL_SECONDS:
+        ttl_seconds = DEFAULT_TTL_SECONDS
+    else:
+        ttl_seconds = raw_ttl
+
+    raw_auto_deny = base.get("auto_deny_on_timeout", False)
+    auto_deny = bool(raw_auto_deny) if isinstance(raw_auto_deny, bool) else False
+
+    normalized = dict(base)
+    normalized["relay_token"] = relay_token
+    normalized["ttl_seconds"] = ttl_seconds
+    normalized["auto_deny_on_timeout"] = auto_deny
+    return normalized, generated
 
 
 def normalize_theme(raw_theme: Any, *, strict: bool = False) -> dict[str, str]:
@@ -505,10 +579,13 @@ def _persist_config_atomically(
     server_block: dict[str, Any],
     theme: dict[str, str],
     buttons: list[dict[str, Any]],
+    approvals_block: dict[str, Any] | None = None,
+    *,
+    create_backup: bool = True,
 ) -> None:
     """Backup existing config.yaml into backups/ (retaining 5 newest) and atomically write clean YAML."""
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    if cfg_path.exists():
+    if create_backup and cfg_path.exists():
         backups_dir = cfg_path.parent / "backups"
         backups_dir.mkdir(parents=True, exist_ok=True)
         stamp = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 1_000_000_000:09d}"
@@ -521,7 +598,7 @@ def _persist_config_atomically(
         for old in history[:-MAX_BACKUPS]:
             old.unlink(missing_ok=True)
 
-    stored = {
+    stored: dict[str, Any] = {
         "server": {
             "host": str(server_block.get("host", "0.0.0.0")),
             "port": int(server_block.get("port", 8765)),
@@ -530,6 +607,8 @@ def _persist_config_atomically(
         "theme": dict(theme),
         "buttons": buttons,
     }
+    if isinstance(approvals_block, dict) and approvals_block.get("relay_token"):
+        stored["approvals"] = dict(approvals_block)
 
     fd, tmpname = tempfile.mkstemp(dir=cfg_path.parent, prefix=".config.", suffix=".tmp")
     try:
@@ -545,7 +624,7 @@ def _is_valid_token(value: Any) -> bool:
 
 
 def load_config(path: Path = CONFIG_PATH, example_path: Path = EXAMPLE_PATH) -> dict[str, Any]:
-    """Load config.yaml (auto-generating from example on first run) with unified server.token."""
+    """Load config.yaml (auto-generating from example on first run) with unified server.token and approvals.relay_token."""
     if not path.exists():
         raw = yaml.safe_load(example_path.read_text(encoding="utf-8")) or {}
         raw_server = dict(raw.get("server") or {})
@@ -555,11 +634,13 @@ def load_config(path: Path = CONFIG_PATH, example_path: Path = EXAMPLE_PATH) -> 
         theme = normalize_theme(raw.get("theme"), strict=False)
         raw_buttons = raw.get("buttons") if isinstance(raw.get("buttons"), list) else []
         buttons = [_normalize_loaded_button(item) for item in raw_buttons if isinstance(item, dict)]
+        approvals, _ = _normalize_approvals_config(raw.get("approvals"), generate_token=True)
 
         stored = {
             "server": {"host": host, "port": port, "token": token},
             "theme": theme,
             "buttons": buttons,
+            "approvals": approvals,
         }
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(yaml.safe_dump(stored, allow_unicode=True, sort_keys=False), encoding="utf-8")
@@ -594,14 +675,30 @@ def load_config(path: Path = CONFIG_PATH, example_path: Path = EXAMPLE_PATH) -> 
 
     buttons = [_normalize_loaded_button(item) for item in raw_buttons if isinstance(item, dict)]
     theme = normalize_theme(raw.get("theme"), strict=False)
+    approvals, generated_relay_token = _normalize_approvals_config(
+        raw.get("approvals"),
+        generate_token=True,
+    )
+
+    server_block = {"host": host, "port": port, "token": token}
+    if generated_relay_token:
+        _persist_config_atomically(
+            path,
+            server_block,
+            theme,
+            buttons,
+            approvals,
+            create_backup=False,
+        )
 
     return {
-        "server": {"host": host, "port": port, "token": token},
+        "server": server_block,
         "host": host,
         "port": port,
         "token": token,
         "theme": theme,
         "buttons": buttons,
+        "approvals": approvals,
         "_config_path": str(path),
     }
 
@@ -627,6 +724,9 @@ def create_app(
     ai_sessions_interval: float = 5.0,
     agy_usage_cache: AgyUsageCache | None = None,
     icons_dir: Path | None = None,
+    approval_store: ApprovalStore | None = None,
+    audit_log_path: Path | None = None,
+    approval_expiry_interval: float = 1.0,
 ) -> FastAPI:
     # Ensure in-memory config fields are normalized even for minimal test configs.
     server = dict(config.get("server") or {})
@@ -641,6 +741,8 @@ def create_app(
     config["buttons"] = [
         _normalize_loaded_button(b) for b in config.get("buttons", []) if isinstance(b, dict)
     ]
+    approvals_cfg, _ = _normalize_approvals_config(config.get("approvals"), generate_token=False)
+    config["approvals"] = approvals_cfg
 
     if icons_dir is not None:
         resolved_icons_dir = Path(icons_dir)
@@ -650,6 +752,32 @@ def create_app(
         resolved_icons_dir = Path(config["_config_path"]).parent / "icons"
     else:
         resolved_icons_dir = ICONS_DIR
+
+    if audit_log_path is not None:
+        resolved_audit_log_path = Path(audit_log_path)
+    elif config.get("_audit_log_path"):
+        resolved_audit_log_path = Path(config["_audit_log_path"])
+    elif config.get("_config_path"):
+        resolved_audit_log_path = Path(config["_config_path"]).parent / "audit" / "approvals.jsonl"
+    else:
+        resolved_audit_log_path = DEFAULT_AUDIT_LOG_PATH
+
+    def _current_secrets() -> tuple[str, ...]:
+        s_tok = str(config.get("server", {}).get("token") or config.get("token") or "")
+        r_tok = str(config.get("approvals", {}).get("relay_token") or "")
+        return tuple(t for t in (s_tok, r_tok) if t)
+
+    store = (
+        approval_store
+        if approval_store is not None
+        else ApprovalStore(
+            audit_log_path=resolved_audit_log_path,
+            default_ttl_seconds=approvals_cfg["ttl_seconds"],
+            auto_deny_on_timeout=approvals_cfg["auto_deny_on_timeout"],
+            redacted_secrets=_current_secrets,
+        )
+    )
+    expiry_interval = max(0.01, float(approval_expiry_interval))
 
     action_executor = executor or ActionExecutor(config["buttons"])
     manager = ConnectionManager()
@@ -717,15 +845,29 @@ def create_app(
                         await manager.broadcast(usage_cache.payload())
                 await manager.wait_interval_or_join(1.0)
 
+        async def _approvals_expiry_loop() -> None:
+            while True:
+                await asyncio.sleep(expiry_interval)
+                try:
+                    expired_payloads = store.expire_due()
+                    if expired_payloads and manager.count > 0:
+                        for expired_msg in expired_payloads:
+                            await manager.broadcast(expired_msg)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Error in background approvals expiry loop")
+
         metrics_task = asyncio.create_task(_metrics_loop())
         ai_sessions_task = asyncio.create_task(_ai_sessions_loop())
         agy_usage_task = asyncio.create_task(_agy_usage_loop())
+        approvals_expiry_task = asyncio.create_task(_approvals_expiry_loop())
         try:
             yield
         finally:
-            for bg_task in (metrics_task, ai_sessions_task, agy_usage_task):
+            for bg_task in (metrics_task, ai_sessions_task, agy_usage_task, approvals_expiry_task):
                 bg_task.cancel()
-            for bg_task in (metrics_task, ai_sessions_task, agy_usage_task):
+            for bg_task in (metrics_task, ai_sessions_task, agy_usage_task, approvals_expiry_task):
                 try:
                     await bg_task
                 except asyncio.CancelledError:
@@ -739,6 +881,7 @@ def create_app(
     app.state.ai_session_collector = ai_collector
     app.state.agy_usage_cache = usage_cache
     app.state.icons_dir = resolved_icons_dir
+    app.state.approval_store = store
 
     @app.get("/admin", include_in_schema=False)
     async def admin_redirect(request: Request) -> RedirectResponse:
@@ -788,7 +931,13 @@ def create_app(
 
         previous_buttons = list(config["buttons"])
         cfg_path = Path(config.get("_config_path", CONFIG_PATH))
-        _persist_config_atomically(cfg_path, config["server"], clean_theme, clean_buttons)
+        _persist_config_atomically(
+            cfg_path,
+            config["server"],
+            clean_theme,
+            clean_buttons,
+            config.get("approvals"),
+        )
 
         config["buttons"] = clean_buttons
         config["theme"] = clean_theme
@@ -945,6 +1094,113 @@ def create_app(
             "entries": entries,
         }
 
+    def _expected_relay_token() -> str:
+        return str(config.get("approvals", {}).get("relay_token") or "")
+
+    @app.post("/api/approvals")
+    async def create_approval(request: Request) -> dict[str, Any]:
+        _require_relay_auth(request, _expected_relay_token())
+        try:
+            payload = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Request body must be valid JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+
+        if "full_content" not in payload:
+            raise HTTPException(status_code=400, detail="full_content is required")
+        if "content_complete" not in payload:
+            raise HTTPException(status_code=400, detail="content_complete is required")
+
+        try:
+            record, ws_payload = store.create_request(
+                source=payload.get("source"),
+                agent=payload.get("agent"),
+                session_label=payload.get("session_label"),
+                kind=payload.get("kind"),
+                title=payload.get("title"),
+                full_content=payload.get("full_content"),
+                content_complete=payload.get("content_complete"),
+                dispatch_ref=payload.get("dispatch_ref"),
+                ttl_seconds=payload.get("ttl_seconds"),
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        notified = await manager.broadcast(ws_payload)
+        return {
+            "ok": True,
+            "approval_ref": record.approval_ref,
+            "content_sha256": record.content_sha256,
+            "created_at": record.created_at,
+            "expires_at": record.expires_at,
+            "notified_clients": notified,
+        }
+
+    @app.get("/api/approvals/{approval_ref}")
+    async def get_approval(
+        request: Request,
+        approval_ref: str,
+        wait: str | None = None,
+        timeout: float = 25.0,
+    ) -> dict[str, Any]:
+        _require_relay_auth(request, _expected_relay_token())
+        if timeout < 0:
+            raise HTTPException(status_code=400, detail="timeout must be non-negative")
+        capped_timeout = min(float(timeout), MAX_WAIT_TIMEOUT_SECONDS)
+
+        should_wait = (wait or "").strip().lower() in {"1", "true", "yes"}
+        if should_wait:
+            record, expired_broadcast = await store.wait_for_resolution(
+                approval_ref,
+                timeout=capped_timeout,
+            )
+        else:
+            record, expired_broadcast = store.get_record(approval_ref)
+
+        if expired_broadcast is not None and manager.count > 0:
+            await manager.broadcast(expired_broadcast)
+
+        if record is None:
+            raise HTTPException(status_code=404, detail="Approval request not found")
+
+        return record.to_status_dict()
+
+    @app.post("/api/approvals/{approval_ref}/resolved")
+    async def resolve_approval_external(
+        request: Request,
+        approval_ref: str,
+    ) -> dict[str, Any]:
+        _require_relay_auth(request, _expected_relay_token())
+        try:
+            payload = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Request body must be valid JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+
+        try:
+            record, resolved_broadcast = store.resolve_external(
+                approval_ref=approval_ref,
+                outcome=payload.get("outcome"),
+                message=payload.get("message"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if record is None or resolved_broadcast is None:
+            raise HTTPException(status_code=404, detail="Approval request not found")
+
+        notified = await manager.broadcast(resolved_broadcast)
+        return {
+            "ok": True,
+            "approval_ref": record.approval_ref,
+            "status": record.status,
+            "outcome": record.outcome,
+            "resolved_at": record.resolved_at,
+            "notified_clients": notified,
+        }
+
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket) -> None:
         await websocket.accept()
@@ -995,6 +1251,12 @@ def create_app(
                         except Exception:
                             manager.remove(websocket)
                 asyncio.create_task(initial_usage())
+
+            pending_approvals, expired_broadcasts = store.list_pending_ws_requests()
+            for expired_msg in expired_broadcasts:
+                await manager.broadcast(expired_msg)
+            for approval_msg in pending_approvals:
+                await websocket.send_json(approval_msg)
 
             while True:
                 try:
@@ -1067,6 +1329,32 @@ def create_app(
                         if not ok:
                             result["error_code"] = "REFRESH_FAILED"
                         await websocket.send_json(result)
+                elif message.get("type") == "approval_decision":
+                    request_id = message.get("request_id") if isinstance(message.get("request_id"), str) else ""
+                    approval_ref = (
+                        message.get("approval_ref") if isinstance(message.get("approval_ref"), str) else ""
+                    )
+                    client_ip = websocket.client.host if websocket.client else None
+                    reason = message.get("reason") if isinstance(message.get("reason"), str) else None
+                    decision_result = store.handle_decision(
+                        approval_ref=approval_ref,
+                        decision=message.get("decision"),
+                        content_sha256=message.get("content_sha256"),
+                        client_ip=client_ip,
+                        reason=reason,
+                    )
+                    await websocket.send_json(
+                        {
+                            "type": "approval_result",
+                            "request_id": request_id,
+                            "approval_ref": approval_ref,
+                            "ok": decision_result.ok,
+                            "outcome": decision_result.outcome,
+                            "message": decision_result.message,
+                        }
+                    )
+                    if decision_result.broadcast_resolved is not None:
+                        await manager.broadcast(decision_result.broadcast_resolved)
                 else:
                     await websocket.send_json(
                         {"type": "error", "error_code": "INVALID_MESSAGE", "message": "Unsupported message type"}

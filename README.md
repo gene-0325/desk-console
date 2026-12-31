@@ -1,17 +1,18 @@
 # desk-console
 
-把閒置智慧型手機或平板固定放在桌邊，變身成一台專屬的 **Windows 桌面控制台**：點按按鈕即可快速啟動電腦上的程式、捷徑、網頁或資料夾，透過電腦端本機網頁編輯器拖曳編排按鈕並即時同步至手機畫面，同時內建即時系統與 NVIDIA 顯卡數據監測、三頁左右滑動（快速啟動／數據監測／時鐘狀態與夜間調暗）、本機唯讀 AI Session 狀態小卡、Antigravity 額度顯示、按鈕資料夾（群組）以及自定義按鈕 icon 圖片。
+把閒置智慧型手機或平板固定放在桌邊，變身成一台專屬的 **Windows 桌面控制台**：點按按鈕即可快速啟動電腦上的程式、捷徑、網頁或資料夾，透過電腦端本機網頁編輯器拖曳編排按鈕並即時同步至手機畫面，同時內建即時系統與 NVIDIA 顯卡數據監測、三頁左右滑動（快速啟動／數據監測／時鐘狀態與夜間調暗）、本機唯讀 AI Session 狀態小卡、Antigravity 額度顯示、按鈕資料夾（群組）、自定義按鈕 icon 圖片，以及 AI 權限請求批核通知與單鍵拒絕（階段 A）。
 
-**目前版本：Protocol v0.7**（向下相容 v0.2–v0.6 與舊版 `config.yaml`）。
+**目前版本：Protocol v0.8**（向下相容 v0.2–v0.7 與舊版 `config.yaml`）。
 
 ### 功能亮點
 
 - **快速啟動白名單**：4×3 深色玻璃擬態按鈕格，支援 `launch`／`url`／`folder` 動作，手機端只傳送 `action_id`。
 - **本機網頁編輯器**：`http://localhost:8765/admin` 拖曳排序、即時同步手機、自動備份與原子寫入。
 - **即時數據監測**：CPU／記憶體／網路／運行時間，選配 NVIDIA GPU 使用率、VRAM 與溫度。
-- **Antigravity 額度顯示（v0.5）**：由電腦端呼叫本機 `agy usage --json` 取得額度資訊並推播至手機數據監測頁，支援快取與手動重整。
-- **按鈕資料夾／群組（v0.6）**：頂層資料夾按鈕點入 4×3 子格，編輯器可點入資料夾拖曳排序並即時同步。
-- **自定義按鈕 icon 圖片（v0.7）**：編輯器上傳 PNG／JPG／WebP 圖片作為按鈕 icon，載入失敗自動 fallback 回 Emoji。
+- **Antigravity 額度顯示（v0.5）**：電腦端於背景執行緒透過 `agy usage --json`（`shell=False`、10 秒逾時）取得 Claude 與 Gemini 額度並快取 3 分鐘，失敗時保留舊資料並標示更新時間，手機端支援 30 秒冷卻手動重整；`ai_sessions` 保留 Codex 唯讀偵測。
+- **按鈕資料夾／群組（v0.6）**：頂層資料夾按鈕點入 4×3 子格（最多 11 顆子按鈕＋右下角固定「上一頁」），深度限一層，編輯器可於預覽中點入資料夾拖曳排序並即時同步，向下相容舊版 `config.yaml`。
+- **自定義按鈕 icon 圖片（v0.7）**：支援上傳 PNG／JPG／WebP（magic-bytes 檢查、`≤ 512 KB`、`≤ 1024×1024`），由系統產生隨機檔名存於本機 `pc-agent/icons/`（已進 `.gitignore`），區網 Bearer 認證搭配雙層快取（記憶體＋磁碟），載入失敗自動 fallback 回 Emoji，刪除或替換時自動清理孤立圖檔。
+- **AI 權限請求批核階段 A（v0.8，通知＋Deny-only）**：提供雙層驗證之 localhost 中繼 API（`loopback`＋`approvals.relay_token`）、128-bit 隨機 `approval_ref`、單次決定防重、雙端規範化 `content_sha256` 驗簽、60 秒逾時自動失效退回電腦端、斷線 fail-closed，以及本機 `pc-agent/audit/approvals.jsonl` 稽核紀錄（已進 `.gitignore`）。
 
 本專案採 **MIT 授權**開源，手機端使用 **Flutter** 開發（目前優先驗證 Android，保留日後擴充至 iOS／平板／桌面端的彈性），搭配 Windows 端 **Python（FastAPI）** 輕量服務與零建置原生 HTML/CSS/JS 網頁編輯器（`admin/`），透過純區網 WebSocket 即時通訊。
 
@@ -26,17 +27,18 @@
 │   手機端 App (Flutter)     │ ◄─────────────────────────► │  Windows 電腦端服務        │
 │   - 橫放、全螢幕、前景常亮  │   ws://<host>:8765/ws       │  (pc-agent / FastAPI)     │
 │   - 三頁滑動：啟動/監測/時鐘│   JSON 文字訊息 + Token 驗證 │  - 讀取 config.yaml 白名單 │
-│   - 深色玻璃擬態 4×3 按鈕格│   Protocol v0.7             │  - 執行 launch/url/folder │
+│   - 深色玻璃擬態 4×3 按鈕格│   Protocol v0.8             │  - 執行 launch/url/folder │
 │   - 即時監測、電量與夜間調暗│                             │  - psutil + nvidia-smi 監測│
-│   - 本機唯讀 AI Session 狀態│                             │  - 唯讀 AI Session 狀態推播│
+│   - 額度顯示與 Codex 唯讀卡│                             │  - agy 額度與 Codex 狀態   │
+│   - AI 權限通知＋Deny-only │                             │  - /api/approvals 中繼 API │
 │   - 僅傳送 action_id       │                             │  - 僅限本機 /admin 編輯器  │
 └───────────────────────────┘                             └─────────────▲─────────────┘
                                                                         │ localhost only
-                                                                        │ http://localhost:8765/admin
+                                                                        │ /admin + /api/* (+ relay_token)
                                                           ┌─────────────┴─────────────┐
-                                                          │  電腦端網頁編輯器 (admin/) │
-                                                          │  - 4×3 所見即所得拖曳排序  │
-                                                          │  - 本機檔案瀏覽與即時同步  │
+                                                          │  本機管理介面與中繼協作    │
+                                                          │  - 網頁編輯器 (admin/)     │
+                                                          │  - Orca Coordinator 中繼  │
                                                           └───────────────────────────┘
 ```
 
@@ -53,16 +55,22 @@
 | **M1.5 網頁編輯器、即時同步與深色玻璃擬態美化** | 僅限本機的 `admin/` 網頁編輯器（4×3 拖曳排序、新增／編輯／刪除按鈕、Emoji 選擇器、本機檔案／資料夾瀏覽、自動備份與原子寫入）、`buttons_updated` 即時推播同步、手機端深色玻璃擬態（`dark_glass`）介面與主題強調色下發；協定升級至 v0.3 | **已完成** |
 | **M2 數據監測** | `pc-agent` 以 `psutil` 每秒推送 CPU／記憶體／網路上傳下載速率／系統運行時間，並選配透過 `nvidia-smi` 讀取 NVIDIA GPU 使用率、VRAM 與溫度（無 NVIDIA 顯卡時自動隱藏不報錯）；App 端採深色玻璃擬態、零 `BackdropFilter` 設計，提供即時卡片與 60 秒 sparkline 走勢圖 | **已完成** |
 | **M3 體驗打磨** | 三頁 `PageView` 左右滑動與底部指示點（快速啟動／數據監測／時鐘與狀態）、時鐘與狀態頁（大時鐘＋日期＋電腦連線狀態＋手機電量與充電狀態）、夜間調暗手動切換與設定持久化（透過 Android 原生視窗亮度調整）、以及斷線自動重連 | **已完成** |
-| **AI Session 唯讀狀態（Phase 3 第一項）** | 協定升級至 v0.4：`pc-agent` 每 5 秒以**本機唯讀／程序與狀態偵測**方式彙整本機 AI Agent 執行狀態，嚴格白名單去敏後推播 `ai_sessions` 至手機端數據監測頁顯示；手機端純唯讀不提供 Allow／Deny 批核；v0.5 起保留 Codex 唯讀狀態 | **已完成（v0.4，見下方限制）** |
-| **包 1：Antigravity 額度顯示** | 協定升級至 v0.5：`pc-agent` 於背景執行緒呼叫本機 `agy usage --json`（`shell=False`、10 秒逾時，不阻塞每秒 `metrics` 推播），結果快取 3 分鐘；呼叫失敗時保留上次成功資料並標示更新時間；手機端可手動重整（30 秒冷卻）；`ai_sessions` 保留 Codex 唯讀狀態 | **已完成（v0.5）** |
+| **AI Session 唯讀狀態（Phase 3 第一項）** | 協定升級至 v0.4：`pc-agent` 每 5 秒以**本機唯讀／程序與狀態偵測**方式彙整本機 AI Agent 執行狀態，嚴格白名單去敏後推播 `ai_sessions` 至手機端數據監測頁顯示；v0.5 起保留 Codex 唯讀狀態偵測 | **已完成（v0.4）** |
+| **包 1：Antigravity 額度顯示** | 協定升級至 v0.5：`pc-agent` 於背景執行緒呼叫本機 `agy usage --json`（`shell=False`、10 秒逾時，不阻塞每秒 `metrics` 推播），顯示 Claude 與 Gemini 額度並快取 3 分鐘；呼叫失敗時保留上次成功資料並標示更新時間；手機端可手動重整（30 秒冷卻）；`ai_sessions` 保留 Codex 唯讀偵測 | **已完成（v0.5）** |
 | **包 2：按鈕資料夾／群組** | 協定升級至 v0.6：頂層資料夾按鈕點入 4×3 子格（最多 11 顆子按鈕＋右下角固定「上一頁」）、資料夾深度限一層；編輯器預覽可點入資料夾拖曳排序並即時同步手機；向下相容舊版 `config.yaml`；安全邊界維持白名單 `action_id` | **已完成（v0.6）** |
-| **包 3：自定義按鈕 icon 圖片** | 協定升級至 v0.7：編輯器上傳 PNG／JPG／WebP（≤ 512 KB、≤ 1024×1024），純標準函式庫 magic bytes 驗證並由系統產生隨機檔名，存放於本機 `pc-agent/icons/`（已列入 `.gitignore`）；區網手機以 Bearer token 驗證讀取並本機快取，載入失敗自動 fallback 回 Emoji；刪除或替換按鈕時自動清理孤立圖檔 | **已完成（v0.7）** |
+| **包 3：自定義按鈕 icon 圖片** | 協定升級至 v0.7：編輯器上傳 PNG／JPG／WebP（`≤ 512 KB`、`≤ 1024×1024`），純標準函式庫 magic-bytes 驗證並由系統產生隨機檔名，存放於本機 `pc-agent/icons/`（已列入 `.gitignore`）；區網手機以 Bearer token 驗證讀取並採雙層快取（記憶體＋磁碟），載入失敗自動 fallback 回 Emoji；刪除或替換按鈕時自動清理孤立圖檔 | **已完成（v0.7）** |
+| **包 4（階段 A）：AI 權限請求批核（通知＋Deny-only）** | 協定升級至 v0.8：新增雙層驗證之 localhost 中繼 API（`loopback`＋`approvals.relay_token`）、128-bit 隨機 `approval_ref`、單次決定防重、雙端規範化 `content_sha256` 驗簽、60 秒逾時自動失效退回電腦端、斷線 fail-closed、手機全螢幕批核覆蓋層（僅提供 Deny，不開放 Allow），以及本機 `pc-agent/audit/approvals.jsonl` 稽核紀錄（已列入 `.gitignore`） | **已完成（v0.8）** |
 | **Phase 2** | Tauri 桌面殼（`desktop/`）、手機與電腦開機自啟、QR Code 配對、天氣、媒體／音量控制 | 規劃中 |
 
-> **已知限制 — AI Session 唯讀狀態（Phase 3 第一項）**：
-> - `ai_sessions` 僅提供**本機唯讀／程序與狀態偵測**，本專案不逆向或直接呼叫各廠商雲端 API。
-> - 目前 `ai_sessions` 實測**僅 Codex 穩定偵測得到**；Antigravity 額度改由 v0.5 `agy_usage`（呼叫本機官方 `agy usage --json` CLI）顯示。
-> - 手機端採純唯讀顯示，**不提供 Allow／Deny 批核或任何遠端操作指令**。
+### 已知限制（Known Limitations）
+
+- **額度與 AI Session 偵測**：
+  - **Claude 與 Gemini 額度**現已可透過電腦端本機官方 `agy usage --json` CLI 讀取並顯示於手機數據監測頁（需電腦已安裝並登入 Antigravity CLI）。
+  - `ai_sessions` 維持**本機程序／rollout 唯讀偵測**，絕不逆向或直接呼叫各廠商雲端 API；目前保留並穩定偵測 **Codex** 本機工作階段。
+- **AI 權限請求批核（階段 A，v0.8）**：
+  - 批核目前僅支援 **通知＋Deny-only**；**Allow 尚未開放**，且未開啟 Orca 全域 coordinator approve 設定（後端對非 `deny` 決定一律拒收並回傳 `allow_disabled`）。
+  - 批核僅支援 **Orca orchestration worker**（不涵蓋一般手動對話、bot 聊天室或獨立 Codex TUI／exec）。
+  - **檔案修改類 diff 完整性尚未驗證**（目前實測已確認 shell 指令類 escalation 於 `summary.title` 具完整命令字串，檔案修改類 diff 完整度仍待後續驗證）。
 
 > **關於桌面殼（`desktop/`）**：網頁版編輯器 `http://localhost:8765/admin` 已提供完整的本機圖形化編輯與即時同步體驗；後續規劃以 Tauri 封裝同一份 `admin/` 介面提供獨立視窗與系統匣圖示。
 
@@ -83,22 +91,24 @@ desk-console/
 │   ├── test/                            # Flutter 單元與 Widget 測試
 │   └── pubspec.yaml                     # Dart / Flutter 套件設定
 ├── pc-agent/                            # Windows Python 電腦端服務
-│   ├── agent.py                         # 主程式（FastAPI + WebSocket v0.7 + localhost 管理 API + 背景推播）
+│   ├── agent.py                         # 主程式（FastAPI + WebSocket v0.8 + localhost 管理與批核中繼 API）
 │   ├── actions.py                       # 白名單動作執行器（.exe/.lnk/.url、安全協定網址、資料夾）
 │   ├── metrics.py                       # psutil 系統監測與選配 nvidia-smi GPU 採集器
 │   ├── ai_sessions.py                   # 純唯讀本機 AI Session 狀態採集與白名單去敏器（保留 Codex）
 │   ├── agy_usage.py                     # 本機 `agy usage --json` 額度採集、快取與冷卻控制（v0.5）
 │   ├── icons.py                         # 自訂按鈕 icon 驗證、隨機檔名儲存與孤立檔清理（v0.7）
+│   ├── approvals.py                     # AI 權限批核階段 A 狀態機、content_sha256 與稽核記錄器（v0.8）
 │   ├── config.example.yaml              # 設定檔範本（安全可提交，使用通用佔位設定）
 │   ├── requirements.txt                 # Python 相依套件（含 FastAPI、uvicorn、PyYAML、psutil）
 │   ├── tests/fixtures/                  # 去敏後的測試樣本資料
 │   ├── test_agent.py                    # 單元、WebSocket、監測、AI Session、資料夾與管理 API 安全測試
 │   ├── test_agy_usage.py                # Antigravity 額度採集測試
-│   └── test_icons.py                    # 自訂 icon 上傳／讀取／清理安全測試
+│   ├── test_icons.py                    # 自訂 icon 上傳／讀取／清理安全測試
+│   └── test_approvals.py                # AI 權限批核階段 A 安全、驗簽、防重、逾時與稽核測試
 ├── shared/
-│   └── protocol.md                      # WebSocket + JSON 與管理 API 協定規格（v0.7）
+│   └── protocol.md                      # WebSocket + JSON 與管理／批核中繼 API 協定規格（v0.8）
 ├── LICENSE                              # MIT 授權條款
-├── .gitignore                           # 排除 config.yaml、backups/、icons/、虛擬環境、建置產物與日誌
+├── .gitignore                           # 排除 config.yaml、backups/、icons/、audit/、虛擬環境、建置產物與日誌
 └── README.md                            # 本說明文件
 ```
 
@@ -140,12 +150,16 @@ python agent.py
   - 若電腦裝有 NVIDIA 顯卡且系統 `PATH` 可執行 `nvidia-smi`，會自動附帶 GPU 名稱、使用率、VRAM 用量與 GPU 溫度；若無 NVIDIA 顯卡或 `nvidia-smi` 不存在，會靜默省略 GPU 欄位且不報錯。
   - 本機 AI Session 狀態（`ai_sessions`）採純唯讀／程序與狀態偵測模式每 5 秒推播，僅傳送去敏後的代理名稱、簡短工作區名稱（basename）、狀態與最後活動時間，絕不讀取或傳輸提示詞、對話內容、API 金鑰或完整本機路徑；v0.5 起保留 Codex 唯讀狀態。
 - Antigravity 額度顯示（`agy_usage`，v0.5）：
-  - 若電腦已安裝 Antigravity CLI（`agy`），`pc-agent` 會於背景執行緒以 `shell=False`、10 秒逾時呼叫 `agy usage --json`，不阻塞每秒 `metrics` 推播。
+  - 若電腦已安裝 Antigravity CLI（`agy`），`pc-agent` 會於背景執行緒以 `shell=False`、10 秒逾時呼叫 `agy usage --json` 取得 Claude 與 Gemini 額度，不阻塞每秒 `metrics` 推播。
   - 結果快取 3 分鐘；呼叫失敗時保留上次成功資料並附上最後更新時間；手機端可手動重整（30 秒冷卻）。
   - 未安裝 `agy` 時僅顯示無法取得狀態，不影響其他功能。
+- AI 權限請求批核階段 A（v0.8，通知＋Deny-only）：
+  - 首次啟動若設定檔尚未包含 `approvals.relay_token`，`pc-agent` 會自動產生隨機本機中繼憑證並寫入本機 `config.yaml`（絕不印出於日誌或回傳至區網）。
+  - 提供雙層驗證之 localhost 中繼 API（`/api/approvals*`，強制 `loopback`＋`approvals.relay_token`）、128-bit 隨機 `approval_ref`、單次決定防重、雙端規範化 `content_sha256` 驗簽、60 秒逾時自動失效退回電腦端與斷線 fail-closed；所有事件逐筆寫入本機 `pc-agent/audit/approvals.jsonl`（已列入 `.gitignore`）。
+  - 目前階段 A 僅支援通知與單鍵拒絕（Deny-only），**尚未開放 Allow**。
 - 需要新增或調整按鈕時，直接開啟本機網頁編輯器 **`http://localhost:8765/admin`** 即可圖形化編輯並即時同步手機，不需手動改 YAML 或重啟服務。
 
-> 注意：`pc-agent/config.yaml`、自動產生的 `pc-agent/backups/` 備份目錄與 `pc-agent/icons/` 自訂圖片目錄皆已列入 `.gitignore`，請勿手動強制提交到 Git。
+> 注意：`pc-agent/config.yaml`（含 `server.token` 與 `approvals.relay_token`）、自動產生的 `pc-agent/backups/` 備份目錄、`pc-agent/icons/` 自訂圖片目錄與 `pc-agent/audit/` 稽核日誌目錄皆已列入 `.gitignore`，請勿手動強制提交到 Git。
 
 > 執行測試：於 `pc-agent/` 虛擬環境啟用狀態下執行 `python -m pytest`。
 
@@ -185,8 +199,9 @@ http://localhost:8765/admin
 
 #### 本機管理安全說明
 - `/admin` 頁面以及 `/api/buttons`、`/api/browse`、`/api/icons` 管理 API **強制僅允許 `localhost`（`127.0.0.1`／`::1`）連入**；任何來自區網其他裝置的請求皆會直接回傳 HTTP `403 Forbidden`。
+- 批核中繼端點 `/api/approvals`、`/api/approvals/{approval_ref}` 與 `/api/approvals/{approval_ref}/resolved` 強制採**雙層驗證**：除了限定 `localhost`（非 loopback 一律 `403`）外，還須於 `X-Relay-Token` 或 `Authorization: Bearer` 帶入與 `approvals.relay_token` 相符之憑證（常數時間比對，缺少或錯誤一律 `401`）。
 - 按鈕圖片讀取端點 `/icons/<檔名>` 對區網裝置要求 `Authorization: Bearer <token>`（常數時間比對），未授權回傳 HTTP `401`；檔名僅接受系統產生的格式，拒絕任何路徑分隔符或 `..`。
-- 管理 API 永遠不會回傳或覆寫 `server.token`。
+- 管理與中繼 API 永遠不會回傳或覆寫 `server.token` 與 `approvals.relay_token`。
 
 ---
 
@@ -235,8 +250,9 @@ flutter build apk --debug
    - **斷線自動重連**：電腦重啟或 Wi-Fi 暫時中斷時，App 會自動以指數退避（最長間隔 30 秒）重試連線，恢復連線後自動同步最新按鈕與主題。
 4. 狀態列顯示為「已連線」後，畫面支援三頁 `PageView` 左右滑動與底部指示點切換：
    - **第 1 頁（快速啟動）**：深色玻璃擬態（零 `BackdropFilter`）4×3 按鈕格；點按按鈕即時收到執行回饋並具備 1 秒防誤觸保護；點按資料夾按鈕進入子格，右下角「上一頁」返回；設有自訂圖片的按鈕顯示圖片，載入失敗自動改顯示 Emoji。
-   - **第 2 頁（數據監測）**：每秒更新 CPU／記憶體／網路速率／系統運行時間與 60 秒 sparkline 走勢圖，偵測到 NVIDIA 顯卡時自動顯示 GPU 與溫度卡片，並於下方顯示 Antigravity 額度卡片（可手動重整）與本機唯讀 AI Session 狀態小卡（純唯讀，不提供 Allow／Deny 批核）。
+   - **第 2 頁（數據監測）**：每秒更新 CPU／記憶體／網路速率／系統運行時間與 60 秒 sparkline 走勢圖，偵測到 NVIDIA 顯卡時自動顯示 GPU 與溫度卡片，並於下方顯示 Antigravity 額度卡片（Claude 與 Gemini 額度，支援 30 秒冷卻手動重整）與本機唯讀 Codex AI Session 狀態小卡。
    - **第 3 頁（時鐘與狀態）**：大型數位時鐘、日期、電腦連線狀態，以及手機即時電量與充電狀態；夜間調暗模式可於設定頁手動切換並自動持久化。
+   - **全螢幕 AI 權限批核通知覆蓋層（v0.8 階段 A）**：當受監管的 Orca orchestration worker 觸發權限請求時，手機會即時彈出高對比通知覆蓋層（暫停夜間調暗），支援雙向捲動檢視完整請求內容與單鍵拒絕（Deny-only，不提供 Allow）；手機端於收到請求時同步重算 `content_sha256` 驗簽，驗簽失敗、斷線或逾時時立即鎖死按鈕並 fail-closed 退回電腦端處理。
 
 #### 3. Funtouch OS（與其他 Android 系統）電池白名單提醒
 
@@ -250,30 +266,30 @@ flutter build apk --debug
 
 ## 測試與驗證基線
 
-目前 v0.7 版本的驗證基線如下（提交前皆須全數通過）：
+目前 v0.8 版本的驗證基線如下（提交前皆須全數通過）：
 
 | 項目 | 指令 | 基線結果 |
 |---|---|---|
-| 電腦端單元與整合測試 | `python -m pytest`（於 `pc-agent/` 虛擬環境中執行） | **41 passed** |
+| 電腦端單元與整合測試 | `python -m pytest`（於 `pc-agent/` 虛擬環境中執行） | **51 passed** |
 | 網頁編輯器語法檢查 | `node --check admin/app.js` | 無錯誤 |
-| Flutter 靜態分析 | `flutter analyze`（於 `app/`） | **No issues found** |
-| Flutter 單元與 Widget 測試 | `flutter test`（於 `app/`） | **72 passed** |
+| Flutter 靜態分析 | `flutter analyze`（於 `app/`） | **No issues found**（0 issues） |
+| Flutter 單元與 Widget 測試 | `flutter test`（於 `app/`） | **89 passed** |
 
 ---
 
 ## 通訊協定
 
-完整的 WebSocket + JSON 與本機管理 API 協定規格（Protocol v0.7，包含 `hello`、`welcome`、`buttons_updated`、`theme`、`action`、`action_result`、`ping`／`pong`、`metrics`、`ai_sessions`、`agy_usage`、`refresh_agy_usage`、`agy_usage_refresh_result`、資料夾按鈕與 `icon_image` 欄位、錯誤碼、`/api/buttons`、`/api/browse`、`/api/icons` 與 `/icons/<檔名>`）請參閱 [shared/protocol.md](shared/protocol.md)。歡迎社群依此協定開發其他平台的客戶端或電腦端代理程式。
+完整的 WebSocket + JSON 與本機管理／批核中繼 API 協定規格（Protocol v0.8，包含 `hello`、`welcome`、`buttons_updated`、`theme`、`action`、`action_result`、`ping`／`pong`、`metrics`、`ai_sessions`、`agy_usage`、`refresh_agy_usage`、`agy_usage_refresh_result`、`approval_request`、`approval_decision`、`approval_result`、`approval_resolved`、資料夾按鈕與 `icon_image` 欄位、錯誤碼、`/api/buttons`、`/api/browse`、`/api/icons`、`/api/approvals*` 與 `/icons/<檔名>`）請參閱 [shared/protocol.md](shared/protocol.md)。歡迎社群依此協定開發其他平台的客戶端或電腦端代理程式。
 
 ---
 
 ## 安全提醒
 
 - **僅限區網（LAN）使用**：本服務使用未加密的 `ws://` WebSocket，設計上僅供受信任的家庭／辦公室區網使用。
-- **管理介面與 API 僅允許 `localhost`**：`/admin` 與 `/api/*` 強制只接受本機回環連線，不開放區網遠端管理。
+- **管理與中繼 API 僅允許 `localhost`**：`/admin` 與 `/api/*` 強制只接受本機回環連線，不開放區網遠端管理；`/api/approvals*` 更額外要求 `approvals.relay_token` 驗證。
 - **嚴禁設定路由器 Port Forwarding**：絕對不要將 Port `8765` 轉發或暴露到公開網際網路。
-- **不要提交 `config.yaml`、token 或個人圖片**：切勿將含配對 token 或個人本機路徑的 `pc-agent/config.yaml`、`pc-agent/backups/` 備份檔或 `pc-agent/icons/` 上傳圖片提交至任何 Git repository。
-- **白名單安全邊界**：手機端只能傳送 `action_id`，無法要求電腦執行任意指令或開啟未授權路徑。
+- **不要提交 `config.yaml`、token、稽核日誌或個人圖片**：切勿將含配對／中繼 token 或個人本機路徑的 `pc-agent/config.yaml`、`pc-agent/backups/` 備份檔、`pc-agent/icons/` 上傳圖片或 `pc-agent/audit/` 稽核日誌（含 `approvals.jsonl`）提交至任何 Git repository。
+- **白名單與 Fail-Closed 安全邊界**：快速啟動手機端只能傳送 `action_id`，無法要求電腦執行任意指令或開啟未授權路徑；AI 批核階段 A 嚴格限制為通知＋Deny-only，任何斷線、逾時、驗簽失敗或異常一律 fail-closed 退回電腦端，絕不自動放行。
 - **遠端需求建議走 Tailscale**：若日後需要從外部網路連線操作，請透過 **Tailscale** 等私人加密 VPN 網路連回區網電腦，不需修改本協定或開放公網連接埠。
 
 ---

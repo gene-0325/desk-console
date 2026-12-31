@@ -10,6 +10,7 @@ import 'package:desk_console/ui/screens/clock_status_page.dart';
 import 'package:desk_console/ui/screens/metrics_page.dart';
 import 'package:desk_console/ui/screens/settings_screen.dart';
 import 'package:desk_console/ui/widgets/action_button_tile.dart';
+import 'package:desk_console/ui/widgets/approval_overlay.dart';
 import 'package:desk_console/ui/widgets/glass_surface.dart';
 import 'package:desk_console/utils/color_utils.dart';
 
@@ -26,12 +27,14 @@ class ConsoleScreen extends StatefulWidget {
     this.deviceControlService,
     this.iconCacheService,
     this.clockNow,
+    this.showApprovalOverlay = true,
   });
 
   final DeskConsoleController controller;
   final DeviceControlService? deviceControlService;
   final IconCacheService? iconCacheService;
   final DateTime Function()? clockNow;
+  final bool showApprovalOverlay;
 
   static const Color connectedColor = Color(0xFF22C55E);
   static const Color connectingColor = Color(0xFFF59E0B);
@@ -227,61 +230,76 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
           );
           final activeFolder = _resolveActiveFolder(widget.controller.buttons);
 
-          return Scaffold(
-            backgroundColor: DarkGlassPalette.bgTopLeft,
-            body: DarkGlassBackground(
-              key: const Key('dark_glass_background'),
-              accentColor: accentColor,
-              child: SafeArea(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
-                  child: Column(
-                    children: <Widget>[
-                      _buildStatusBar(
-                        context,
-                        accentColor,
-                        activeFolder: _currentPage == 0 ? activeFolder : null,
+          return Stack(
+            fit: StackFit.expand,
+            children: <Widget>[
+              Scaffold(
+                backgroundColor: DarkGlassPalette.bgTopLeft,
+                body: DarkGlassBackground(
+                  key: const Key('dark_glass_background'),
+                  accentColor: accentColor,
+                  child: SafeArea(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+                      child: Column(
+                        children: <Widget>[
+                          _buildStatusBar(
+                            context,
+                            accentColor,
+                            activeFolder:
+                                _currentPage == 0 ? activeFolder : null,
+                          ),
+                          const SizedBox(height: 8),
+                          Expanded(
+                            child: PageView(
+                              key: const Key('console_page_view'),
+                              controller: _pageController,
+                              onPageChanged: (int index) {
+                                if (_currentPage != index) {
+                                  setState(() {
+                                    _currentPage = index;
+                                  });
+                                }
+                              },
+                              children: <Widget>[
+                                _buildQuickLaunchPage(
+                                  context,
+                                  accentColor,
+                                  activeFolder: activeFolder,
+                                ),
+                                MetricsPage(
+                                  controller: widget.controller,
+                                  accentColor: accentColor,
+                                  onOpenSettings: _openSettings,
+                                  nowProvider: widget.clockNow,
+                                ),
+                                ClockStatusPage(
+                                  controller: widget.controller,
+                                  deviceControlService: _deviceControlService,
+                                  accentColor: accentColor,
+                                  nowProvider: widget.clockNow,
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          _buildPageIndicator(accentColor),
+                        ],
                       ),
-                      const SizedBox(height: 8),
-                      Expanded(
-                        child: PageView(
-                          key: const Key('console_page_view'),
-                          controller: _pageController,
-                          onPageChanged: (int index) {
-                            if (_currentPage != index) {
-                              setState(() {
-                                _currentPage = index;
-                              });
-                            }
-                          },
-                          children: <Widget>[
-                            _buildQuickLaunchPage(
-                              context,
-                              accentColor,
-                              activeFolder: activeFolder,
-                            ),
-                            MetricsPage(
-                              controller: widget.controller,
-                              accentColor: accentColor,
-                              onOpenSettings: _openSettings,
-                              nowProvider: widget.clockNow,
-                            ),
-                            ClockStatusPage(
-                              controller: widget.controller,
-                              deviceControlService: _deviceControlService,
-                              accentColor: accentColor,
-                              nowProvider: widget.clockNow,
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      _buildPageIndicator(accentColor),
-                    ],
+                    ),
                   ),
                 ),
               ),
-            ),
+              if (widget.showApprovalOverlay &&
+                  widget.controller.hasActiveApproval)
+                Positioned.fill(
+                  child: ApprovalOverlay(
+                    controller: widget.controller,
+                    accentColor: accentColor,
+                    nowProvider: widget.clockNow,
+                  ),
+                ),
+            ],
           );
         },
       ),

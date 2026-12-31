@@ -52,6 +52,141 @@ class ActionFeedbackEvent {
   final String? errorCode;
 }
 
+/// Lifecycle state of an active Stage A approval notification card.
+enum ApprovalItemStatus {
+  pending,
+  sending,
+  resolved,
+  unknownResult,
+}
+
+/// Immutable queue item representing an active Protocol v0.8 `approval_request`
+/// and its client-side verification, countdown, and Stage A deny state.
+@immutable
+class ApprovalQueueItem {
+  const ApprovalQueueItem({
+    required this.request,
+    this.status = ApprovalItemStatus.pending,
+    this.pendingRequestId,
+    this.outcome,
+    this.statusMessage,
+    this.resolvedAt,
+    this.expiredLocally = false,
+  });
+
+  static const Duration warningThreshold = Duration(seconds: 10);
+  static const Duration denyLockThreshold = Duration(seconds: 3);
+
+  final ApprovalRequestMessage request;
+  final ApprovalItemStatus status;
+  final String? pendingRequestId;
+  final String? outcome;
+  final String? statusMessage;
+  final DateTime? resolvedAt;
+  final bool expiredLocally;
+
+  String get approvalRef => request.approvalRef;
+  bool get hashValid => request.hashValid;
+  bool get isPending => status == ApprovalItemStatus.pending;
+  bool get isSending => status == ApprovalItemStatus.sending;
+  bool get isResolved => status == ApprovalItemStatus.resolved;
+  bool get isUnknownResult => status == ApprovalItemStatus.unknownResult;
+
+  Duration remainingAt(DateTime now) => request.remainingAt(now);
+
+  int remainingSecondsAt(DateTime now) {
+    final ms = remainingAt(now).inMilliseconds;
+    if (ms <= 0) {
+      return 0;
+    }
+    return (ms + 999) ~/ 1000;
+  }
+
+  bool isExpiredAt(DateTime now) =>
+      expiredLocally ||
+      outcome == ApprovalOutcome.expired ||
+      remainingAt(now) <= Duration.zero;
+
+  bool isNearExpiryLockedAt(DateTime now) =>
+      remainingAt(now) <= denyLockThreshold;
+
+  /// Stage A Deny button is enabled ONLY when connected, hash verification
+  /// passed, item is pending, not expired, strictly > 3s remaining, and server
+  /// permits `"deny"`.
+  bool canDeny({
+    required bool isConnected,
+    required DateTime now,
+  }) {
+    if (!isConnected || !hashValid || status != ApprovalItemStatus.pending) {
+      return false;
+    }
+    if (isExpiredAt(now) || isNearExpiryLockedAt(now)) {
+      return false;
+    }
+    return request.allowedActions.contains(ApprovalDecisionMessage.decisionDeny);
+  }
+
+  /// Safe local dismiss is shown whenever the card is locked (expired, <= 3s
+  /// lock, denied, already_resolved, delivery_failed, disconnected, 5s
+  /// unknown-timeout, or hashValid == false) and not currently sending.
+  bool canDismiss({
+    required bool isConnected,
+    required DateTime now,
+  }) {
+    return !isSending && !canDeny(isConnected: isConnected, now: now);
+  }
+
+  ApprovalQueueItem copyWith({
+    ApprovalRequestMessage? request,
+    ApprovalItemStatus? status,
+    String? pendingRequestId,
+    bool clearPendingRequestId = false,
+    String? outcome,
+    String? statusMessage,
+    bool clearStatusMessage = false,
+    DateTime? resolvedAt,
+    bool? expiredLocally,
+  }) {
+    return ApprovalQueueItem(
+      request: request ?? this.request,
+      status: status ?? this.status,
+      pendingRequestId: clearPendingRequestId
+          ? null
+          : (pendingRequestId ?? this.pendingRequestId),
+      outcome: outcome ?? this.outcome,
+      statusMessage: clearStatusMessage
+          ? null
+          : (statusMessage ?? this.statusMessage),
+      resolvedAt: resolvedAt ?? this.resolvedAt,
+      expiredLocally: expiredLocally ?? this.expiredLocally,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is ApprovalQueueItem &&
+        other.request == request &&
+        other.status == status &&
+        other.pendingRequestId == pendingRequestId &&
+        other.outcome == outcome &&
+        other.statusMessage == statusMessage &&
+        other.resolvedAt == resolvedAt &&
+        other.expiredLocally == expiredLocally;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        request,
+        status,
+        pendingRequestId,
+        outcome,
+        statusMessage,
+        resolvedAt,
+        expiredLocally,
+      );
+}
+
 class _PendingAction {
   _PendingAction({
     required this.requestId,
@@ -66,7 +201,8 @@ class _PendingAction {
 
 /// Manages WebSocket lifecycle, protocol handshake (`hello`/`welcome`),
 /// heartbeat (`ping`/`pong`), exponential backoff reconnect, `4001` auth
-/// failure handling, and M1 quick-launch action dispatch + feedback.
+/// failure handling, M1 quick-launch action dispatch + feedback, and
+/// Protocol v0.8 Stage A approval notifications (deny-only, fail-closed).
 class DeskConsoleController extends ChangeNotifier {
   DeskConsoleController({
     required SettingsStorage settingsStorage,
@@ -84,6 +220,8 @@ class DeskConsoleController extends ChangeNotifier {
     this.buttonFeedbackDuration = const Duration(seconds: 1),
     this.agyRefreshTimeout = const Duration(seconds: 12),
     this.agyCooldownTickInterval = const Duration(seconds: 1),
+    this.approvalDecisionTimeout = const Duration(seconds: 5),
+    this.approvalTickInterval = const Duration(seconds: 1),
   })  : _settingsStorage = settingsStorage,
         _deviceControlService = deviceControlService,
         _iconCacheService = iconCacheService ?? IconCacheService(),
@@ -113,6 +251,8 @@ class DeskConsoleController extends ChangeNotifier {
   final Duration buttonFeedbackDuration;
   final Duration agyRefreshTimeout;
   final Duration agyCooldownTickInterval;
+  final Duration approvalDecisionTimeout;
+  final Duration approvalTickInterval;
 
   final StreamController<ActionFeedbackEvent> _feedbackController =
       StreamController<ActionFeedbackEvent>.broadcast();
@@ -121,6 +261,9 @@ class DeskConsoleController extends ChangeNotifier {
   final Map<String, ActionButtonVisualState> _buttonStates =
       <String, ActionButtonVisualState>{};
   final Map<String, Timer> _buttonFeedbackResetTimers = <String, Timer>{};
+  final List<ApprovalQueueItem> _approvalQueue = <ApprovalQueueItem>[];
+  final Map<String, Timer> _approvalDecisionTimers = <String, Timer>{};
+  Timer? _approvalTickTimer;
 
   ConnectionConfig? _config;
   ConsoleConnectionState _connectionState = ConsoleConnectionState.disconnected;
@@ -185,6 +328,24 @@ class DeskConsoleController extends ChangeNotifier {
   bool get isAgyRefreshOnCooldown => _agyCooldownRemainingSeconds > 0;
   String? get agyRefreshErrorMessage => _agyRefreshErrorMessage;
   bool get nightDimEnabled => _nightDimEnabled;
+
+  /// Night dim overlay is suspended whenever an active approval overlay is
+  /// displayed so approval content remains crisp and legible (§13.7).
+  bool get effectiveNightDimEnabled => _nightDimEnabled && !hasActiveApproval;
+
+  /// Ordered active Stage A approval queue (deduplicated by `approvalRef`).
+  List<ApprovalQueueItem> get approvalQueue =>
+      List<ApprovalQueueItem>.unmodifiable(_approvalQueue);
+
+  /// Head approval request currently displayed in the full-screen overlay.
+  ApprovalQueueItem? get activeApproval =>
+      _approvalQueue.isNotEmpty ? _approvalQueue.first : null;
+
+  bool get hasActiveApproval => _approvalQueue.isNotEmpty;
+
+  /// Current local clock reading (injectable for deterministic tests).
+  DateTime currentNow() => _now();
+
   String? get serverVersion => _serverVersion;
   String? get authErrorMessage => _authErrorMessage;
   String? get lastErrorMessage => _lastErrorMessage;
@@ -247,7 +408,7 @@ class DeskConsoleController extends ChangeNotifier {
     }
     _nightDimEnabled = enabled;
     _notifySafely();
-    await _deviceControlService?.setNightDim(enabled);
+    await _deviceControlService?.setNightDim(enabled && !hasActiveApproval);
     if (persist && !_disposed) {
       await _settingsStorage.saveNightDimEnabled(enabled);
     }
@@ -327,10 +488,97 @@ class DeskConsoleController extends ChangeNotifier {
     _cancelSessionTimers();
     _failPendingActions(emitFeedback: false);
     _cancelPendingAgyRefresh();
+    _handleApprovalsOnDisconnect();
     await _closeActiveSocket();
     _connectionState = ConsoleConnectionState.disconnected;
     _nextReconnectDelay = null;
     _notifySafely();
+  }
+
+  /// Sends a Stage A deny-only `approval_decision` for [approvalRef].
+  ///
+  /// Strictly enforces client-side preconditions: connected, `hashValid == true`,
+  /// pending status, not expired, and remaining time > 3s. Transitions item to
+  /// `sending` (preventing double-tap) and starts a 5s unknown-outcome timeout.
+  ///
+  /// Returns `true` if the deny decision frame was transmitted over WebSocket.
+  bool denyApproval(
+    String approvalRef, {
+    String reason = ApprovalDecisionMessage.defaultReason,
+  }) {
+    if (_disposed) {
+      return false;
+    }
+    if (!isConnected || _channel == null) {
+      return false;
+    }
+
+    final index = _indexOfApproval(approvalRef);
+    if (index < 0) {
+      return false;
+    }
+    final item = _approvalQueue[index];
+    final now = _now();
+    if (!item.canDeny(isConnected: isConnected, now: now)) {
+      return false;
+    }
+
+    final requestId = _requestIdGenerator();
+    _approvalQueue[index] = item.copyWith(
+      status: ApprovalItemStatus.sending,
+      pendingRequestId: requestId,
+      statusMessage: '正在傳送拒絕決定...',
+    );
+
+    _approvalDecisionTimers.remove(approvalRef)?.cancel();
+    _approvalDecisionTimers[approvalRef] = Timer(approvalDecisionTimeout, () {
+      _handleApprovalDecisionTimeout(approvalRef, requestId);
+    });
+    _notifySafely();
+
+    final sent = _sendProtocolMessage(
+      ApprovalDecisionMessage(
+        requestId: requestId,
+        approvalRef: approvalRef,
+        contentSha256: item.request.contentSha256,
+        reason: reason,
+      ),
+    );
+    if (!sent) {
+      _approvalDecisionTimers.remove(approvalRef)?.cancel();
+      final currentIdx = _indexOfApproval(approvalRef);
+      if (currentIdx >= 0) {
+        _approvalQueue[currentIdx] = _approvalQueue[currentIdx].copyWith(
+          status: ApprovalItemStatus.unknownResult,
+          clearPendingRequestId: true,
+          statusMessage: '結果不明，請至電腦確認',
+        );
+      }
+      _syncApprovalTicker();
+      _notifySafely();
+      return false;
+    }
+
+    return true;
+  }
+
+  /// Safely dismisses [approvalRef] from the local queue without ever sending
+  /// any approval/allow message to the server.
+  bool dismissApproval(String approvalRef) {
+    if (_disposed) {
+      return false;
+    }
+    final index = _indexOfApproval(approvalRef);
+    if (index < 0) {
+      return false;
+    }
+    final wasActive = _approvalQueue.isNotEmpty;
+    _approvalQueue.removeAt(index);
+    _approvalDecisionTimers.remove(approvalRef)?.cancel();
+    _syncApprovalTicker();
+    _syncNativeNightDimForApprovalChange(wasActive: wasActive);
+    _notifySafely();
+    return true;
   }
 
   /// Sends an M1 `action` message for [actionId] if connected and not throttled.
@@ -561,7 +809,7 @@ class DeskConsoleController extends ChangeNotifier {
       return;
     }
 
-    final parsed = ProtocolParser.parse(raw);
+    final parsed = ProtocolParser.parse(raw, now: _now);
     if (parsed == null) {
       return;
     }
@@ -579,6 +827,12 @@ class DeskConsoleController extends ChangeNotifier {
         _handleAgyUsage(parsed);
       case AgyUsageRefreshResultMessage():
         _handleAgyUsageRefreshResult(parsed);
+      case ApprovalRequestMessage():
+        _handleApprovalRequest(parsed);
+      case ApprovalResultMessage():
+        _handleApprovalResult(parsed);
+      case ApprovalResolvedMessage():
+        _handleApprovalResolved(parsed);
       case ActionResultMessage():
         _handleActionResult(parsed);
       case PingMessage():
@@ -591,6 +845,7 @@ class DeskConsoleController extends ChangeNotifier {
       case HelloMessage():
       case ActionMessage():
       case RefreshAgyUsageMessage():
+      case ApprovalDecisionMessage():
         break;
     }
   }
@@ -919,6 +1174,7 @@ class DeskConsoleController extends ChangeNotifier {
     _cancelSessionTimers();
     _failPendingActions(emitFeedback: false);
     _cancelPendingAgyRefresh();
+    _handleApprovalsOnDisconnect();
     _closeActiveSocket();
 
     if (_manualDisconnect) {
@@ -955,6 +1211,7 @@ class DeskConsoleController extends ChangeNotifier {
     _cancelSessionTimers();
     _failPendingActions(emitFeedback: false);
     _cancelPendingAgyRefresh();
+    _handleApprovalsOnDisconnect();
     _closeActiveSocket();
 
     _authErrorMessage = message;
@@ -1081,6 +1338,228 @@ class DeskConsoleController extends ChangeNotifier {
     }
   }
 
+  int _indexOfApproval(String approvalRef) {
+    for (var i = 0; i < _approvalQueue.length; i++) {
+      if (_approvalQueue[i].approvalRef == approvalRef) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  void _handleApprovalRequest(ApprovalRequestMessage message) {
+    // Deduplicate by approvalRef to avoid duplicate cards on re-broadcast.
+    if (_indexOfApproval(message.approvalRef) >= 0) {
+      return;
+    }
+
+    final wasActive = _approvalQueue.isNotEmpty;
+    final now = _now();
+    final alreadyExpired = message.remainingAt(now) <= Duration.zero;
+    final item = (alreadyExpired && message.hashValid)
+        ? ApprovalQueueItem(
+            request: message,
+            status: ApprovalItemStatus.resolved,
+            outcome: ApprovalOutcome.expired,
+            statusMessage: '已逾時失效，請於電腦處理',
+            expiredLocally: true,
+          )
+        : ApprovalQueueItem(
+            request: message,
+            status: ApprovalItemStatus.pending,
+          );
+
+    _approvalQueue.add(item);
+    _syncApprovalTicker();
+    _syncNativeNightDimForApprovalChange(wasActive: wasActive);
+    _notifySafely();
+  }
+
+  void _handleApprovalResult(ApprovalResultMessage result) {
+    var index = _indexOfApproval(result.approvalRef);
+    if (index < 0 && result.requestId.isNotEmpty) {
+      for (var i = 0; i < _approvalQueue.length; i++) {
+        if (_approvalQueue[i].pendingRequestId == result.requestId) {
+          index = i;
+          break;
+        }
+      }
+    }
+    if (index < 0) {
+      return;
+    }
+
+    final item = _approvalQueue[index];
+    _approvalDecisionTimers.remove(item.approvalRef)?.cancel();
+    _approvalQueue[index] = item.copyWith(
+      status: ApprovalItemStatus.resolved,
+      clearPendingRequestId: true,
+      outcome: result.outcome,
+      statusMessage: _resolveApprovalStatusMessage(
+        outcome: result.outcome,
+        rawMessage: result.message,
+      ),
+      resolvedAt: _now().toUtc(),
+      expiredLocally: result.outcome == ApprovalOutcome.expired
+          ? true
+          : item.expiredLocally,
+    );
+    _syncApprovalTicker();
+    _notifySafely();
+  }
+
+  void _handleApprovalResolved(ApprovalResolvedMessage message) {
+    final index = _indexOfApproval(message.approvalRef);
+    if (index < 0) {
+      return;
+    }
+
+    final item = _approvalQueue[index];
+    _approvalDecisionTimers.remove(item.approvalRef)?.cancel();
+    _approvalQueue[index] = item.copyWith(
+      status: ApprovalItemStatus.resolved,
+      clearPendingRequestId: true,
+      outcome: message.outcome,
+      statusMessage: _resolveApprovalStatusMessage(
+        outcome: message.outcome,
+        rawMessage: message.message,
+      ),
+      resolvedAt: message.resolvedAt ?? _now().toUtc(),
+      expiredLocally: message.outcome == ApprovalOutcome.expired
+          ? true
+          : item.expiredLocally,
+    );
+    _syncApprovalTicker();
+    _notifySafely();
+  }
+
+  void _handleApprovalDecisionTimeout(String approvalRef, String requestId) {
+    _approvalDecisionTimers.remove(approvalRef);
+    if (_disposed) {
+      return;
+    }
+    final index = _indexOfApproval(approvalRef);
+    if (index < 0) {
+      return;
+    }
+    final item = _approvalQueue[index];
+    if (item.status != ApprovalItemStatus.sending ||
+        item.pendingRequestId != requestId) {
+      return;
+    }
+
+    _approvalQueue[index] = item.copyWith(
+      status: ApprovalItemStatus.unknownResult,
+      clearPendingRequestId: true,
+      statusMessage: '結果不明，請至電腦確認',
+    );
+    _syncApprovalTicker();
+    _notifySafely();
+  }
+
+  /// Fail-closed disconnect protection: keep approval cards visible, cancel
+  /// in-flight decision timers, and transition any in-flight `sending` card
+  /// into `unknownResult` (never show success).
+  void _handleApprovalsOnDisconnect() {
+    if (_approvalDecisionTimers.isNotEmpty) {
+      for (final timer in _approvalDecisionTimers.values) {
+        timer.cancel();
+      }
+      _approvalDecisionTimers.clear();
+    }
+    for (var i = 0; i < _approvalQueue.length; i++) {
+      final item = _approvalQueue[i];
+      if (item.status == ApprovalItemStatus.sending) {
+        _approvalQueue[i] = item.copyWith(
+          status: ApprovalItemStatus.unknownResult,
+          clearPendingRequestId: true,
+          statusMessage: '結果不明，請至電腦確認',
+        );
+      }
+    }
+    _syncApprovalTicker();
+  }
+
+  void _syncApprovalTicker() {
+    final needsTicker = !_disposed &&
+        _approvalQueue.any(
+          (ApprovalQueueItem item) =>
+              item.status == ApprovalItemStatus.pending && !item.expiredLocally,
+        );
+    if (!needsTicker) {
+      _approvalTickTimer?.cancel();
+      _approvalTickTimer = null;
+      return;
+    }
+    _approvalTickTimer ??= Timer.periodic(
+      approvalTickInterval,
+      (_) => _onApprovalTick(),
+    );
+  }
+
+  void _onApprovalTick() {
+    if (_disposed) {
+      _approvalTickTimer?.cancel();
+      _approvalTickTimer = null;
+      return;
+    }
+    final now = _now();
+    for (var i = 0; i < _approvalQueue.length; i++) {
+      final item = _approvalQueue[i];
+      if (item.status == ApprovalItemStatus.pending &&
+          !item.expiredLocally &&
+          item.remainingAt(now) <= Duration.zero) {
+        _approvalQueue[i] = item.copyWith(
+          status: item.hashValid
+              ? ApprovalItemStatus.resolved
+              : ApprovalItemStatus.pending,
+          outcome: item.hashValid ? ApprovalOutcome.expired : item.outcome,
+          statusMessage:
+              item.hashValid ? '已逾時失效，請於電腦處理' : item.statusMessage,
+          expiredLocally: true,
+        );
+      }
+    }
+    _syncApprovalTicker();
+    _notifySafely();
+  }
+
+  void _syncNativeNightDimForApprovalChange({required bool wasActive}) {
+    final isActive = _approvalQueue.isNotEmpty;
+    if (wasActive == isActive || !_nightDimEnabled) {
+      return;
+    }
+    // Suspend native brightness dimming while approval overlay is visible,
+    // and restore it once the last approval card is dismissed.
+    _deviceControlService?.setNightDim(!isActive);
+  }
+
+  void _cancelAllApprovalTimers() {
+    _approvalTickTimer?.cancel();
+    _approvalTickTimer = null;
+    for (final timer in _approvalDecisionTimers.values) {
+      timer.cancel();
+    }
+    _approvalDecisionTimers.clear();
+  }
+
+  String _resolveApprovalStatusMessage({
+    required String outcome,
+    required String rawMessage,
+  }) {
+    final trimmed = rawMessage.trim();
+    return switch (outcome) {
+      ApprovalOutcome.denied => '已拒絕此請求',
+      ApprovalOutcome.expired => '已逾時失效，請於電腦處理',
+      ApprovalOutcome.alreadyResolved => '此請求已在電腦端處理',
+      ApprovalOutcome.allowDisabled => '階段 A 停用允許操作，已拒收',
+      ApprovalOutcome.invalidHash => '內容雜湊驗證失敗，後端已拒收，請於電腦確認',
+      ApprovalOutcome.deliveryFailed => '送回失敗，請至電腦確認（不會自動允許）',
+      ApprovalOutcome.unknownRef => '找不到對應的批核請求，請至電腦確認',
+      _ => trimmed.isNotEmpty ? trimmed : '此請求已結束，請於電腦確認',
+    };
+  }
+
   @override
   void dispose() {
     _disposed = true;
@@ -1089,6 +1568,7 @@ class DeskConsoleController extends ChangeNotifier {
     _cancelSessionTimers();
     _failPendingActions(emitFeedback: false);
     _cancelPendingAgyRefresh();
+    _cancelAllApprovalTimers();
     _agyCooldownTimer?.cancel();
     _agyCooldownTimer = null;
     _clearAllButtonStates();

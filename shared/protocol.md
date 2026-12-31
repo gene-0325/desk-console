@@ -1,6 +1,6 @@
-# desk-console 通訊協定規格（Protocol v0.7）
+# desk-console 通訊協定規格（Protocol v0.8）
 
-> 狀態：正式實作規範（對應 M0＋M1＋M1.5＋M2＋M3＋Antigravity 額度顯示＋按鈕資料夾＋自定義按鈕 icon 圖片，向下相容 v0.2–v0.6）
+> 狀態：正式實作規範（對應 M0＋M1＋M1.5＋M2＋M3＋Antigravity 額度顯示＋按鈕資料夾＋自定義按鈕 icon 圖片＋包 4 階段 A 通知與單鍵拒絕，向下相容 v0.2–v0.7）
 > 適用對象：`pc-agent/`（Windows Python 服務）、`app/`（Flutter 手機端）、`admin/`（電腦端編輯器介面）與社群第三方相容實作
 
 本文件定義 `desk-console` 手機端（Client）與電腦端服務（Server / `pc-agent`）之間的區網 WebSocket 通訊協定，以及 M1.5 新增之**僅限本機（localhost-only）**管理 HTTP API。核心原則為**「手機只負責顯示與觸控，電腦端負責執行白名單動作與讀取系統數據」**——手機端永遠不傳送可執行檔路徑、系統指令、命令列參數或網址。
@@ -902,7 +902,241 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
 
 ---
 
-## 13. 安全規範（Security Rules）
+## 13. AI 權限請求通知與單鍵拒絕（Phase A: Notification + Deny-Only — Protocol v0.8 正式實作）
+
+> **狀態：正式實作規範（Protocol v0.8 — 階段 A 通知＋Deny-only，已通過 Jun 審核並納入 3 項安全條件）**
+> 本節定義包 4 低風險 **階段 A（通知＋Deny-only）** 之通訊協定、本機中繼 API、雜湊規範、安全邊界、本機稽核紀錄與驗收標準。**階段 A 嚴禁自行開放 Allow，Allow 是否開放須待階段 A 實機驗收完成後由 Jun 另行決定。**
+
+### 13.1 範圍與安全紅線（強制約束）
+
+1. **嚴格範圍限定**：
+   - 僅涵蓋透過 Orca orchestration 派出、具 Dispatch ID 與 escalation approval ID 的受監管 worker；不涵蓋一般手動 Orca 對話、bot 聊天室或獨立 Codex TUI/exec。
+   - **禁止偽造身分**：`pc-agent` 不得冒充任何 coordinator 的 `--from` handle 呼叫 `orca orchestration deny`；必須由真正的 **coordinator**（如派工主召）透過僅限本機（localhost-only）管理 API 與 `pc-agent` 協作中繼。
+2. **階段 A 嚴格為 Deny-only（不開放 Allow）**：
+   - 不需且不可自行在 Orca 開啟全域「Let coordinators approve worker permission prompts」設定。
+   - 手機端僅呈現**完整請求內容通知**與**單鍵拒絕（Deny）**；任何 `decision != "deny"`（包含 `"allow"`）在階段 A 後端一律強制拒絕並回傳 `outcome: "allow_disabled"`，並寫入本機稽核紀錄。
+3. **Fail-Closed 鐵律**：
+   - 任何異常、逾時、斷線、token 驗證失敗、hash 不符、coordinator 離線或 CLI 送不回去，**絕不預設允許**；未成功拒絕之請求僅保留在電腦端等待真人手動處理。
+4. **完整內容與雙端防竄改校驗（`content_sha256`）**：
+   - 推播給手機的請求必須攜帶完整可檢視內容（`full_content`，例如完整待執行指令或檔案變更說明）與 `content_sha256` 校驗碼，不可僅顯示簡短標題。
+   - **雙端皆須驗證（不可只靠後端）**：手機端收到 `approval_request` 後必須先依第 13.3 節規範自行重算 `content_sha256` 並與 Server 傳來之值比對；**若驗證失敗，手機端必須立即鎖死所有操作按鈕並顯示醒目警告**（不可開放點擊），並於送出 `approval_decision` 時原樣帶回 `content_sha256` 供後端二次驗證（不符則後端拒收 `outcome: "invalid_hash"` 並寫稽核）。
+5. **只綁區網＋既有 Token＋本機中繼呼叫者驗證＋不可猜測 ID＋單次決定**：
+   - **本機中繼 API 強制驗證呼叫者身分**：`/api/approvals`、`/api/approvals/{approval_ref}`、`/api/approvals/{approval_ref}/resolved` 除強制 **localhost-only**（非 loopback 一律 `403`）外，**必須驗證專屬本機中繼憑證**（標頭 `X-Relay-Token: <relay_token>` 或 `Authorization: Bearer <relay_token>`，對應 `config.yaml` 之 `approvals.relay_token`，以常數時間 `hmac.compare_digest` 比對；缺少或錯誤一律回傳 HTTP `401 Unauthorized`），杜絕任意本機程式未經授權偽造 POST 批核請求。`approvals.relay_token` 絕不可出現在 `/api/buttons` 回應、WebSocket 訊息、日誌或稽核檔中。
+   - `pc-agent` ↔ 手機端僅走既有區網 WebSocket（`hello` 常數時間 `server.token` 驗證）。
+   - **不可猜測的 `approval_ref`**：由 `pc-agent` 使用密碼學安全亂數產生（`secrets.token_hex(16)`，128-bit 隨機 32 字元小寫 hex，嚴禁使用遞增序號或可預測值），**且嚴禁外流 Orca 原始 `approval_id`、本機敏感路徑憑證或任何 token**。
+   - **單次決定不可重複（One-Shot Invariant）**：每筆 `approval_ref` 最多僅能被決定一次；一旦進入終態（`denied` / `expired` / `already_resolved` / `delivery_failed`），任何後續重複決定皆須**立即拒絕（`outcome: "already_resolved"` 或 `"expired"`）並強制寫入本機稽核紀錄**。
+6. **逾時自動失效（預設 60 秒）**：
+   - 單筆批核請求預設存活時間（TTL）為 **`60` 秒**（可於 `config.yaml` 的 `approvals.ttl_seconds` 設定，限定範圍 `30`–`120` 秒）。
+   - **雙重逾時鎖定**：
+     - Server 以單調時鐘（`time.monotonic()`）與 `expires_at` 判定，到期立即標記 `expired`、廣播 `approval_resolved`（`outcome: "expired"`），之後收到任何決定一律拒收並寫稽核。
+     - Client 以 `expires_at - server_now` 計算相對倒數（抵抗裝置時鐘偏差），並於**剩餘 3 秒**提前鎖定按鈕防網路延遲誤觸。
+   - **預設逾時策略**：退回電腦端由真人處理（`auto_deny_on_timeout: false`），不自動放行、亦不擅自中斷 worker。
+
+### 13.2 本機中繼 HTTP API（Coordinator ↔ `pc-agent`，嚴格 localhost-only ＋本機中繼 Token 驗證）
+
+以下端點同時強制兩道防護：
+1. **Loopback 限制**：非 loopback 來源一律回傳 HTTP `403 Forbidden`。
+2. **呼叫者身分驗證**：必須攜帶 `X-Relay-Token: <relay_token>`（或 `Authorization: Bearer <relay_token>`），以 `hmac.compare_digest` 與 `config.yaml` 中 `approvals.relay_token` 比對；未設定或驗證失敗一律回傳 HTTP `401 Unauthorized`（首次啟動若未設定 `approvals.relay_token`，`pc-agent` 自動以 `secrets.token_urlsafe(32)` 生成寫入本機 `config.yaml`；所有 HTTP 回應與日誌絕不洩漏此 token）。
+
+| 方法 | 路徑 | 權限 | 說明 |
+|---|---|---|---|
+| `POST` | `/api/approvals` | loopback + `relay_token` | Coordinator 註冊一筆新的待批核請求；Server 以密碼學亂數產生不可猜測之 `approval_ref`（32 hex）、依第 13.3 節計算 `content_sha256`、寫入稽核（`pending`）並立即向所有已驗證手機廣播 `approval_request` |
+| `GET` | `/api/approvals/{approval_ref}` | loopback + `relay_token` | 查詢該筆請求目前狀態（`pending` / `deny_requested` / `denied` / `expired` / `resolved_externally` / `delivery_failed`），支援選配 `?wait=1&timeout=25` 長輪詢等待手機決定或逾時 |
+| `POST` | `/api/approvals/{approval_ref}/resolved` | loopback + `relay_token` | Coordinator 回報電腦端已先行處理，或回報執行 `orca orchestration deny` 後的最終結果（`denied` / `already_resolved` / `delivery_failed`），Server 更新狀態、補寫稽核並廣播 `approval_resolved` |
+
+#### `POST /api/approvals` 請求與回應範例
+
+```json
+{
+  "source": "orca_worker",
+  "agent": "antigravity",
+  "session_label": "desk-console-worker",
+  "dispatch_ref": "ctx_example",
+  "kind": "command",
+  "title": "Run adb install -r",
+  "full_content": "adb install -r build/app/outputs/flutter-apk/app-debug.apk",
+  "content_complete": true,
+  "ttl_seconds": 60
+}
+```
+
+成功回應（`200 OK`）：
+
+```json
+{
+  "ok": true,
+  "approval_ref": "7f3d2b908c1a4f129a3b1234567890ab",
+  "content_sha256": "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8",
+  "created_at": "2026-12-31T12:00:00Z",
+  "expires_at": "2026-12-31T12:01:00Z",
+  "notified_clients": 1
+}
+```
+
+### 13.3 `content_sha256` 規範化雜湊演算法（雙端強制一致）
+
+為避免跨語言（Python／Dart）JSON 跳脫或鍵順序差異，並杜絕分隔符碰撞，`content_sha256` 必須依以下固定欄位順序與**位元組長度前綴 UTF-8 編碼**計算：
+
+1. **固定欄位順序（共 6 欄，皆為字串；缺失不得通過，空字串視為 `""`）**：
+   1. `source`
+   2. `agent`
+   3. `session_label`
+   4. `kind`
+   5. `title`
+   6. `full_content`
+2. **單一欄位編碼格式**：
+   - 將該欄位字串以 **UTF-8（無 BOM、不更改換行字元）** 編碼為位元組序列 `b`。
+   - 產出位元組片段：`<len(b) 的十進位 ASCII 字串> + ":" (0x3A) + b + "\n" (0x0A)`。
+3. **串接與雜湊**：
+   - 依序串接第 1 至第 6 欄之位元組片段，計算 **SHA-256**，輸出 **64 字元小寫十六進位字串**（`[0-9a-f]{64}`）。
+4. **參考虛擬碼（Python / Dart 結果逐位元組完全一致）**：
+
+```python
+fields = [source, agent, session_label, kind, title, full_content]
+buf = bytearray()
+for value in fields:
+    raw = value.encode("utf-8")
+    buf.extend(f"{len(raw)}:".encode("ascii"))
+    buf.extend(raw)
+    buf.extend(b"\n")
+content_sha256 = hashlib.sha256(buf).hexdigest()  # 64-char lowercase hex
+```
+
+5. **手機端強制驗證規範**：
+   - Flutter Client 收到 `approval_request` 後，**必須立即以本地 SHA-256 演算法重算上述 6 欄位之雜湊值**，並與訊息內的 `content_sha256` 比對（不依賴第三方套件，可用純 Dart RFC 6234 實作）。
+   - **驗證失敗時（雜湊不符或格式非 64 位小寫 hex）**：Client 必須立即**鎖死所有按鈕（包含 Deny）並顯示醒目紅色警示「內容完整性驗證失敗，已鎖定操作，請直接於電腦端確認」**，不可只依賴後端驗證。
+
+### 13.4 WebSocket 訊息格式（`pc-agent` ↔ Client）
+
+#### `approval_request`（Server → Client）
+
+```json
+{
+  "type": "approval_request",
+  "approval_ref": "7f3d2b90-8c1a-4f12-9a3b-1234567890ab",
+  "source": "orca_worker",
+  "agent": "antigravity",
+  "session_label": "desk-console-worker",
+  "kind": "command",
+  "title": "Run adb install -r",
+  "full_content": "adb install -r build/app/outputs/flutter-apk/app-debug.apk",
+  "content_complete": true,
+  "content_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "allowed_actions": ["deny"],
+  "created_at": "2026-12-31T12:00:00Z",
+  "expires_at": "2026-12-31T12:01:00Z",
+  "server_now": "2026-12-31T12:00:00Z"
+}
+```
+
+| 欄位 | 型別 | 必填 | 說明 |
+|---|---|---|---|
+| `type` | string | 是 | 固定為 `"approval_request"` |
+| `approval_ref` | string | 是 | Server 產生之不透明 UUID（絕非 Orca 原始 `approval_id`） |
+| `source` | string | 是 | 請求來源，階段 A 固定 `"orca_worker"` |
+| `agent` | string | 是 | Agent 類型（如 `"antigravity"`、`"codex"`） |
+| `session_label` | string | 是 | 簡短工作階段／工作區顯示標籤（不含個人路徑） |
+| `kind` | string | 是 | `"command"`、`"file_edit"` 或 `"other"` |
+| `title` | string | 是 | 簡短標題摘要 |
+| `full_content` | string | 是 | 完整待執行指令或變更內容（供手機完整捲動檢視） |
+| `content_complete` | boolean | 是 | 內容是否完整；若為 `false`，手機必須醒目標示「內容不完整」 |
+| `content_sha256` | string | 是 | `full_content`（UTF-8）之小寫十六進位 SHA-256 校驗碼 |
+| `allowed_actions` | string[] | 是 | 階段 A 固定為 `["deny"]`（絕不含 `"allow"`） |
+| `created_at` | string | 是 | 建立時間（ISO-8601 UTC） |
+| `expires_at` | string | 是 | 逾時失效時間（ISO-8601 UTC） |
+| `server_now` | string | 是 | Server 推送當下時間（ISO-8601 UTC），供 Client 計算無時鐘偏差之相對倒數 |
+
+#### `approval_decision`（Client → Server，僅限已驗證連線）
+
+```json
+{
+  "type": "approval_decision",
+  "request_id": "550e8400-e29b-41d4-a716-446655440123",
+  "approval_ref": "7f3d2b90-8c1a-4f12-9a3b-1234567890ab",
+  "decision": "deny",
+  "content_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "reason": "Denied from desk-console"
+}
+```
+
+#### `approval_result`（Server → 請求端 Client）
+
+```json
+{
+  "type": "approval_result",
+  "request_id": "550e8400-e29b-41d4-a716-446655440123",
+  "approval_ref": "7f3d2b90-8c1a-4f12-9a3b-1234567890ab",
+  "ok": true,
+  "outcome": "denied",
+  "message": "Deny decision recorded and forwarded"
+}
+```
+
+- `outcome` 枚舉值：
+  - `"denied"`：已成功受理並轉交拒絕決定（或已確認完成拒絕）
+  - `"expired"`：請求已逾時失效，不可再批
+  - `"already_resolved"`：請求已在電腦端或其他連線處理完畢
+  - `"allow_disabled"`：階段 A 停用 Allow，強制拒收
+  - `"invalid_hash"`：`content_sha256` 與原請求不符，拒收
+  - `"delivery_failed"`：無法送達 coordinator／Orca（fail-closed：絕不放行，請回電腦端處理）
+  - `"unknown_ref"`：無效或不存在的 `approval_ref`
+
+#### `approval_resolved`（Server → 所有已驗證 Client 廣播）
+
+```json
+{
+  "type": "approval_resolved",
+  "approval_ref": "7f3d2b90-8c1a-4f12-9a3b-1234567890ab",
+  "outcome": "expired",
+  "resolved_at": "2026-12-31T12:01:00Z",
+  "message": "Approval request expired; handle on PC"
+}
+```
+
+### 13.5 失敗情境與 Fail-Closed 行為對照
+
+| 失敗情境 | 後端行為 | 手機端顯示 | 是否可能誤放行 |
+|---|---|---|---|
+| 本機未授權程式呼叫 `/api/approvals*` | 無正確 `relay_token` 一律拒收 `401`（非 loopback 回 `403`） | 不受影響（絕不會收到偽造通知） | **不可能** |
+| 請求超過 60 秒逾時 | 標記 `expired`、寫稽核、廣播 `approval_resolved`、拒收後續決定並寫稽核 | 按鈕提前 3 秒鎖死，顯示「已逾時失效，請於電腦處理」 | **不可能**（退回電腦端） |
+| 同一筆請求被重複送出決定 | 立即拒收 `already_resolved`（或 `expired`）並寫入稽核紀錄 | 卡片維持鎖死，提示「此請求已處理完成」 | **不可能**（單次決定） |
+| 電腦端已先按 Allow/Deny | Coordinator 呼叫 `/resolved` 廣播 `already_resolved` 並寫稽核 | 卡片鎖死並提示「已在電腦端處理」 | **不可能**（先答先贏） |
+| 手機 WebSocket 斷線 | 不做任何動作 | 立即灰顯鎖死按鈕，顯示「連線中斷，此請求不會被允許」 | **不可能** |
+| 手機送出 `"allow"` | 後端強制拒收 `allow_disabled` 並寫入稽核 | 階段 A 介面不提供 Allow 按鈕 | **不可能** |
+| Coordinator 離線或 `orca deny` 失敗 | 回傳 `delivery_failed`、寫入稽核 | 顯示「送回失敗，請至電腦確認（不會自動允許）」 | **不可能**（Orca 原生 fail-closed） |
+| `content_sha256` 驗證失敗（手機端或後端） | 後端拒收 `invalid_hash` 並寫入稽核 | **手機端於收到時即驗證，失敗立刻鎖死按鈕並顯示警告** | **不可能** |
+
+### 13.6 本機稽核紀錄（Audit Log）
+
+- 儲存位置：`pc-agent/audit/approvals.jsonl`（已加入 `.gitignore` 並納入 push 前安全 preflight 掃描，**嚴禁進入 git**）。
+- 寫入格式：每筆事件一行 UTF-8 JSON（append-only，涵蓋建立、拒絕、重複決定拒收、allow_disabled 拒收、invalid_hash 拒收、逾時失效、外部已處理與送回失敗），欄位包含：`timestamp`（ISO-8601 UTC）、`approval_ref`、`source`、`agent`、`dispatch_ref`、`kind`、`full_content`、`content_sha256`、`decision`、`outcome`、`client_ip`、`error_summary`。
+- **嚴禁記錄**：`server.token`、`approvals.relay_token`、Orca 原始 `approval_id` 或任何帳號憑證。
+
+### 13.7 手機端 UI 規範（vivo Y27 橫屏 800×450–1280×720）
+
+- **全螢幕批核覆蓋層**：不透明深色遮罩（**零 `BackdropFilter`、零新增依賴**），點擊背景不可誤關閉；收到新請求時暫停夜間調暗確保清晰可讀。
+- **頂部資訊列**：顯示 `agent`、`session_label`、倒數進度條（剩餘 <=10 秒轉警示色）與待處理佇列徽章（如 `1 / 2`）。
+- **中央完整內容區**：等寬字體搭配雙向 `SingleChildScrollView`，完整展示 `full_content`（不截斷、不造成 RenderFlex overflow）；若 `content_complete == false` 顯示醒目警語；若手機端 `content_sha256` 驗證失敗則立即鎖死按鈕並顯示完整性警告。
+- **底部操作列（階段 A Deny-Only）**：
+  - 清楚醒目的「拒絕（Deny）」按鈕（單擊送出，送出後顯示等待狀態直到收到 `approval_result`；5 秒逾時未回則提示「結果不明，請至電腦確認」）。
+  - 明確說明文字：「階段 A 僅支援通知與拒絕；如需允許請於電腦端操作」。
+  - 過期、斷線、雜湊失敗或已處理時立即鎖死灰顯，不可再次點擊。
+
+### 13.8 階段 A 驗收標準（實作完成必檢清單）
+
+1. 手機端收到待批核通知全螢幕遮罩，且能雙向捲動檢視完整內容（含長指令／多行內容無 overflow）。
+2. 手機端驗證 `content_sha256` 失敗時按鈕立即鎖死並顯示警告。
+3. 手機按 Deny 後，電腦端中繼確實收到拒絕結果；重複送出決定直接拒收並寫入稽核。
+4. 未帶正確 `relay_token` 呼叫本機 `/api/approvals*` 一律回 `401`（非 loopback 回 `403`）；`approval_ref` 具密碼學隨機不可猜測性。
+5. 送出 `decision: "allow"` 時後端一律回 `allow_disabled` 並寫入稽核（階段 A 嚴禁開放 Allow）。
+6. 逾時 60 秒自動失效、廣播鎖定，過期按鈕不可再批。
+7. 本機稽核檔 `pc-agent/audit/approvals.jsonl` 逐筆完整紀錄所有事件（且不含任何 token）。
+8. `pytest`、`flutter analyze`（0 issues）、`flutter test` 全過，並以 `adb install -r` 裝回 vivo Y27 完成實機驗收。
+9. **Allow 功能開放與否，須待階段 A 實機驗收完成後由 Jun 再決定，嚴禁自行開啟。**
+
+---
+
+## 14. 安全規範（Security Rules）
 
 1. **僅限區網（LAN Only）**：WebSocket 服務採用明文 `ws://`，僅設計用於受信任的家庭／辦公室私人區域網路。**嚴禁設定路由器 Port Forwarding 將 Port 8765 暴露至公開網際網路。**
 2. **遠端存取方案**：日後若有跨網遠端控制需求，應透過 **Tailscale** 等點對點加密私人網路連線，不變更本協定格式。

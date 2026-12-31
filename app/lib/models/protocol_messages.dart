@@ -2,12 +2,26 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
-/// Protocol constants aligned with `shared/protocol.md` (Protocol v0.7).
+import 'package:desk_console/utils/approval_hash.dart';
+
+/// Protocol constants aligned with `shared/protocol.md` (Protocol v0.8).
 abstract final class ProtocolConstants {
   static const String appVersion = '0.1.0';
-  static const String protocolVersion = '0.7';
+  static const String protocolVersion = '0.8';
   static const int closeCodeNormal = 1000;
   static const int closeCodeUnauthorized = 4001;
+}
+
+/// Standard `approval_result.outcome` and `approval_resolved.outcome` values
+/// from `shared/protocol.md` §13.4 (Protocol v0.8).
+abstract final class ApprovalOutcome {
+  static const String denied = 'denied';
+  static const String expired = 'expired';
+  static const String alreadyResolved = 'already_resolved';
+  static const String allowDisabled = 'allow_disabled';
+  static const String invalidHash = 'invalid_hash';
+  static const String deliveryFailed = 'delivery_failed';
+  static const String unknownRef = 'unknown_ref';
 }
 
 /// Standard `action_result.error_code` and `agy_usage_refresh_result.error_code`
@@ -1365,6 +1379,433 @@ class PongMessage extends ProtocolMessage {
   }
 }
 
+/// Server -> Client AI approval notification (`type: "approval_request"`,
+/// Protocol v0.8 §13.4).
+///
+/// Independently verifies `content_sha256` on receipt per Jun's Condition #2
+/// (`shared/protocol.md` §13.3). If verification fails, [hashValid] is `false`
+/// and the UI MUST lock all action buttons immediately.
+@immutable
+class ApprovalRequestMessage extends ProtocolMessage {
+  ApprovalRequestMessage({
+    required this.approvalRef,
+    required this.source,
+    required this.agent,
+    required this.sessionLabel,
+    required this.kind,
+    required this.title,
+    required this.fullContent,
+    required this.contentComplete,
+    required this.contentSha256,
+    required List<String> allowedActions,
+    required this.createdAt,
+    required this.expiresAt,
+    required this.serverNow,
+    DateTime? receivedAt,
+  })  : allowedActions = List<String>.unmodifiable(allowedActions),
+        receivedAt = receivedAt ?? DateTime.now(),
+        computedContentSha256 = ApprovalHash.computeContentSha256(
+          source: source,
+          agent: agent,
+          sessionLabel: sessionLabel,
+          kind: kind,
+          title: title,
+          fullContent: fullContent,
+        ),
+        hashValid = ApprovalHash.verifyContentSha256(
+          receivedSha256: contentSha256,
+          source: source,
+          agent: agent,
+          sessionLabel: sessionLabel,
+          kind: kind,
+          title: title,
+          fullContent: fullContent,
+        );
+
+  final String approvalRef;
+  final String source;
+  final String agent;
+  final String sessionLabel;
+  final String kind;
+  final String title;
+  final String fullContent;
+  final bool contentComplete;
+  final String contentSha256;
+  final List<String> allowedActions;
+  final DateTime createdAt;
+  final DateTime expiresAt;
+  final DateTime serverNow;
+
+  /// Local clock timestamp captured when this message arrived, used to compute
+  /// clock-skew-resistant countdowns anchored to `expiresAt - serverNow`.
+  final DateTime receivedAt;
+
+  /// Locally recomputed canonical SHA-256 hex digest per §13.3.
+  final String computedContentSha256;
+
+  /// `true` iff [contentSha256] is a valid 64-char lowercase hex string AND
+  /// exactly matches [computedContentSha256].
+  final bool hashValid;
+
+  /// Server-relative TTL remaining at the instant the message was pushed
+  /// (`expiresAt - serverNow`, clamped to `>= Duration.zero`).
+  Duration get initialTtl {
+    final diff = expiresAt.difference(serverNow);
+    return diff.isNegative ? Duration.zero : diff;
+  }
+
+  /// Total lifetime for progress bar scaling (`expiresAt - createdAt`,
+  /// falling back to [initialTtl] if non-positive).
+  Duration get totalTtl {
+    final diff = expiresAt.difference(createdAt);
+    return diff > Duration.zero ? diff : initialTtl;
+  }
+
+  /// Computes clock-skew-resistant remaining time at local [now] by deducting
+  /// elapsed local time since [receivedAt] from [initialTtl].
+  Duration remainingAt(DateTime now) {
+    final elapsed = now.difference(receivedAt);
+    final effectiveElapsed = elapsed.isNegative ? Duration.zero : elapsed;
+    final remaining = initialTtl - effectiveElapsed;
+    return remaining.isNegative ? Duration.zero : remaining;
+  }
+
+  @override
+  String get type => 'approval_request';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': type,
+        'approval_ref': approvalRef,
+        'source': source,
+        'agent': agent,
+        'session_label': sessionLabel,
+        'kind': kind,
+        'title': title,
+        'full_content': fullContent,
+        'content_complete': contentComplete,
+        'content_sha256': contentSha256,
+        'allowed_actions': allowedActions,
+        'created_at': createdAt.toUtc().toIso8601String(),
+        'expires_at': expiresAt.toUtc().toIso8601String(),
+        'server_now': serverNow.toUtc().toIso8601String(),
+      };
+
+  static ApprovalRequestMessage? tryFromJson(
+    Map<String, Object?> json, {
+    DateTime? receivedAt,
+  }) {
+    final approvalRef = _asNonEmptyString(json['approval_ref'])?.trim();
+    if (approvalRef == null || approvalRef.isEmpty) {
+      return null;
+    }
+
+    // All 6 canonical hash fields must be strings (empty string "" is valid).
+    final source = _asString(json['source']);
+    final agent = _asString(json['agent']);
+    final sessionLabel = _asString(json['session_label']);
+    final kind = _asString(json['kind']);
+    final title = _asString(json['title']);
+    final fullContent = _asString(json['full_content']);
+    if (source == null ||
+        agent == null ||
+        sessionLabel == null ||
+        kind == null ||
+        title == null ||
+        fullContent == null) {
+      return null;
+    }
+
+    final createdAt = _parseDateTimeUtc(json['created_at']);
+    final expiresAt = _parseDateTimeUtc(json['expires_at']);
+    final serverNow = _parseDateTimeUtc(json['server_now']);
+    if (createdAt == null || expiresAt == null || serverNow == null) {
+      return null;
+    }
+
+    // Fail-closed: if `content_complete` is omitted or non-bool, treat as incomplete.
+    final contentComplete =
+        json['content_complete'] is bool ? json['content_complete']! as bool : false;
+
+    // Never drop an approval_request due to malformed/missing content_sha256;
+    // parse it with hashValid == false so UI immediately locks & alerts user.
+    final contentSha256 = _asString(json['content_sha256']) ?? '';
+
+    final rawActions = json['allowed_actions'];
+    final allowedActions = <String>[];
+    if (rawActions is List) {
+      for (final item in rawActions) {
+        if (item is String && item.trim().isNotEmpty) {
+          allowedActions.add(item.trim().toLowerCase());
+        }
+      }
+    }
+
+    return ApprovalRequestMessage(
+      approvalRef: approvalRef,
+      source: source,
+      agent: agent,
+      sessionLabel: sessionLabel,
+      kind: kind,
+      title: title,
+      fullContent: fullContent,
+      contentComplete: contentComplete,
+      contentSha256: contentSha256,
+      allowedActions: allowedActions,
+      createdAt: createdAt,
+      expiresAt: expiresAt,
+      serverNow: serverNow,
+      receivedAt: receivedAt,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is ApprovalRequestMessage &&
+        other.approvalRef == approvalRef &&
+        other.source == source &&
+        other.agent == agent &&
+        other.sessionLabel == sessionLabel &&
+        other.kind == kind &&
+        other.title == title &&
+        other.fullContent == fullContent &&
+        other.contentComplete == contentComplete &&
+        other.contentSha256 == contentSha256 &&
+        listEquals(other.allowedActions, allowedActions) &&
+        other.createdAt == createdAt &&
+        other.expiresAt == expiresAt &&
+        other.serverNow == serverNow &&
+        other.receivedAt == receivedAt &&
+        other.hashValid == hashValid;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        approvalRef,
+        source,
+        agent,
+        sessionLabel,
+        kind,
+        title,
+        fullContent,
+        contentComplete,
+        contentSha256,
+        Object.hashAll(allowedActions),
+        createdAt,
+        expiresAt,
+        serverNow,
+        receivedAt,
+        hashValid,
+      );
+}
+
+/// Client -> Server Stage A deny-only approval decision
+/// (`type: "approval_decision"`, Protocol v0.8 §13.4).
+///
+/// Stage A strictly enforces `decision: "deny"` — this class cannot construct
+/// or serialize an `"allow"` decision.
+@immutable
+class ApprovalDecisionMessage extends ProtocolMessage {
+  const ApprovalDecisionMessage({
+    required this.requestId,
+    required this.approvalRef,
+    required this.contentSha256,
+    this.reason = defaultReason,
+  });
+
+  static const String decisionDeny = 'deny';
+  static const String defaultReason = 'Denied from desk-console';
+
+  final String requestId;
+  final String approvalRef;
+  final String contentSha256;
+  final String reason;
+
+  /// Always `"deny"` in Stage A.
+  String get decision => decisionDeny;
+
+  @override
+  String get type => 'approval_decision';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': type,
+        'request_id': requestId,
+        'approval_ref': approvalRef,
+        'decision': decisionDeny,
+        'content_sha256': contentSha256,
+        'reason': reason,
+      };
+
+  static ApprovalDecisionMessage? tryFromJson(Map<String, Object?> json) {
+    final requestId = _asNonEmptyString(json['request_id']);
+    final approvalRef = _asNonEmptyString(json['approval_ref']);
+    final decision = _asString(json['decision']);
+    final contentSha256 = _asString(json['content_sha256']);
+    if (requestId == null ||
+        approvalRef == null ||
+        decision != decisionDeny ||
+        contentSha256 == null) {
+      return null;
+    }
+    final reason = _asString(json['reason']) ?? defaultReason;
+    return ApprovalDecisionMessage(
+      requestId: requestId,
+      approvalRef: approvalRef,
+      contentSha256: contentSha256,
+      reason: reason,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is ApprovalDecisionMessage &&
+        other.requestId == requestId &&
+        other.approvalRef == approvalRef &&
+        other.contentSha256 == contentSha256 &&
+        other.reason == reason;
+  }
+
+  @override
+  int get hashCode => Object.hash(requestId, approvalRef, contentSha256, reason);
+}
+
+/// Server -> Client acknowledgement for an `approval_decision`
+/// (`type: "approval_result"`, Protocol v0.8 §13.4).
+@immutable
+class ApprovalResultMessage extends ProtocolMessage {
+  const ApprovalResultMessage({
+    required this.requestId,
+    required this.approvalRef,
+    required this.ok,
+    required this.outcome,
+    required this.message,
+  });
+
+  final String requestId;
+  final String approvalRef;
+  final bool ok;
+  final String outcome;
+  final String message;
+
+  @override
+  String get type => 'approval_result';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': type,
+        'request_id': requestId,
+        'approval_ref': approvalRef,
+        'ok': ok,
+        'outcome': outcome,
+        'message': message,
+      };
+
+  static ApprovalResultMessage? tryFromJson(Map<String, Object?> json) {
+    final ok = json['ok'];
+    if (ok is! bool) {
+      return null;
+    }
+    final approvalRef = _asNonEmptyString(json['approval_ref'])?.trim();
+    final outcome = _asNonEmptyString(json['outcome'])?.trim();
+    if (approvalRef == null ||
+        approvalRef.isEmpty ||
+        outcome == null ||
+        outcome.isEmpty) {
+      return null;
+    }
+    final requestId = _asString(json['request_id']) ?? '';
+    final message = _asString(json['message']) ?? '';
+
+    return ApprovalResultMessage(
+      requestId: requestId,
+      approvalRef: approvalRef,
+      ok: ok,
+      outcome: outcome,
+      message: message,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is ApprovalResultMessage &&
+        other.requestId == requestId &&
+        other.approvalRef == approvalRef &&
+        other.ok == ok &&
+        other.outcome == outcome &&
+        other.message == message;
+  }
+
+  @override
+  int get hashCode => Object.hash(requestId, approvalRef, ok, outcome, message);
+}
+
+/// Server -> Client broadcast when an approval request reaches a terminal state
+/// (`type: "approval_resolved"`, Protocol v0.8 §13.4).
+@immutable
+class ApprovalResolvedMessage extends ProtocolMessage {
+  const ApprovalResolvedMessage({
+    required this.approvalRef,
+    required this.outcome,
+    required this.message,
+    this.resolvedAt,
+  });
+
+  final String approvalRef;
+  final String outcome;
+  final DateTime? resolvedAt;
+  final String message;
+
+  @override
+  String get type => 'approval_resolved';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': type,
+        'approval_ref': approvalRef,
+        'outcome': outcome,
+        if (resolvedAt != null)
+          'resolved_at': resolvedAt!.toUtc().toIso8601String(),
+        'message': message,
+      };
+
+  static ApprovalResolvedMessage? tryFromJson(Map<String, Object?> json) {
+    final approvalRef = _asNonEmptyString(json['approval_ref'])?.trim();
+    final outcome = _asNonEmptyString(json['outcome'])?.trim();
+    if (approvalRef == null ||
+        approvalRef.isEmpty ||
+        outcome == null ||
+        outcome.isEmpty) {
+      return null;
+    }
+    final resolvedAt = _parseDateTimeUtc(json['resolved_at']);
+    final message = _asString(json['message']) ?? '';
+
+    return ApprovalResolvedMessage(
+      approvalRef: approvalRef,
+      outcome: outcome,
+      resolvedAt: resolvedAt,
+      message: message,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is ApprovalResolvedMessage &&
+        other.approvalRef == approvalRef &&
+        other.outcome == outcome &&
+        other.resolvedAt == resolvedAt &&
+        other.message == message;
+  }
+
+  @override
+  int get hashCode => Object.hash(approvalRef, outcome, resolvedAt, message);
+}
+
 /// Forward-compatibility container for unrecognized message types.
 @immutable
 class UnknownProtocolMessage extends ProtocolMessage {
@@ -1388,7 +1829,13 @@ abstract final class ProtocolParser {
   /// Parses a raw WebSocket frame into a typed [ProtocolMessage].
   /// Returns `null` when the payload is non-text, invalid JSON, or missing
   /// required fields for its declared `type`.
-  static ProtocolMessage? parse(Object? raw) {
+  ///
+  /// Optional [now] supplies the local receipt timestamp for clock-skew-resistant
+  /// `approval_request` countdowns (defaults to [DateTime.now]).
+  static ProtocolMessage? parse(
+    Object? raw, {
+    DateTime Function()? now,
+  }) {
     if (raw is! String || raw.trim().isEmpty) {
       return null;
     }
@@ -1427,6 +1874,13 @@ abstract final class ProtocolParser {
       'refresh_agy_usage' => RefreshAgyUsageMessage.tryFromJson(map),
       'agy_usage_refresh_result' =>
         AgyUsageRefreshResultMessage.tryFromJson(map),
+      'approval_request' => ApprovalRequestMessage.tryFromJson(
+          map,
+          receivedAt: (now ?? DateTime.now)(),
+        ),
+      'approval_decision' => ApprovalDecisionMessage.tryFromJson(map),
+      'approval_result' => ApprovalResultMessage.tryFromJson(map),
+      'approval_resolved' => ApprovalResolvedMessage.tryFromJson(map),
       'action' => ActionMessage.tryFromJson(map),
       'action_result' => ActionResultMessage.tryFromJson(map),
       'ping' => PingMessage.tryFromJson(map),

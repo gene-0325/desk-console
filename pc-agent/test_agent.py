@@ -122,7 +122,7 @@ def test_valid_hello_sends_welcome_v03_and_action_result():
         )
         welcome = websocket.receive_json()
         assert welcome["type"] == "welcome"
-        assert welcome["protocol_version"] == "0.7"
+        assert welcome["protocol_version"] == "0.8"
         assert websocket.receive_json()["type"] == "agy_usage"
         assert welcome["theme"] == DEFAULT_THEME
         assert welcome["buttons"] == [
@@ -203,8 +203,9 @@ def test_real_example_config_schema_and_actions(tmp_path):
     assert config["theme"] == DEFAULT_THEME
 
     stored = yaml.safe_load(generated.read_text(encoding="utf-8"))
-    assert set(stored.keys()) == {"server", "theme", "buttons"}
+    assert set(stored.keys()) == {"server", "theme", "buttons", "approvals"}
     assert "token" not in stored
+    assert len(stored["approvals"]["relay_token"]) >= 40
 
     platform = FakePlatform()
     executor = ActionExecutor(config["buttons"], platform)
@@ -277,10 +278,12 @@ def test_api_buttons_get_put_validation_backup_persistence_and_ws_sync(tmp_path)
     app = create_app(loaded, ActionExecutor(loaded["buttons"], platform), agy_usage_cache=usage)
     local = TestClient(app, client=("127.0.0.1", 2222))
 
-    # GET /api/buttons never leaks token
+    # GET /api/buttons never leaks token or approvals/relay_token
     r_get = local.get("/api/buttons")
     assert r_get.status_code == 200
     assert "super-secret-token" not in r_get.text
+    assert loaded["approvals"]["relay_token"] not in r_get.text
+    assert "approvals" not in r_get.json()
     assert r_get.json() == {"buttons": [], "theme": DEFAULT_THEME, "connected_clients": 0}
 
     # Validation checks (400)
@@ -329,6 +332,7 @@ def test_api_buttons_get_put_validation_backup_persistence_and_ws_sync(tmp_path)
         r_put = local.put("/api/buttons", json=payload)
         assert r_put.status_code == 200
         assert "super-secret-token" not in r_put.text
+        assert loaded["approvals"]["relay_token"] not in r_put.text
         put_data = r_put.json()
         assert put_data["ok"] is True
         assert put_data["notified_clients"] == 1
@@ -355,16 +359,17 @@ def test_api_buttons_get_put_validation_backup_persistence_and_ws_sync(tmp_path)
     # Disconnect cleanup verified
     assert local.get("/api/buttons").json()["connected_clients"] == 0
 
-    # Backup created in backups/ and persisted YAML is clean
+    # Backup created in backups/ and persisted YAML is clean and preserves approvals
     backups = list((tmp_path / "backups").glob("config.*.yaml"))
     assert len(backups) == 1
     persisted = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    assert set(persisted.keys()) == {"server", "theme", "buttons"}
+    assert set(persisted.keys()) == {"server", "theme", "buttons", "approvals"}
     assert "token" not in persisted
     assert "host" not in persisted
     assert "port" not in persisted
     assert "_config_path" not in persisted
     assert persisted["server"]["token"] == "super-secret-token"
+    assert persisted["approvals"]["relay_token"] == loaded["approvals"]["relay_token"]
     assert persisted["theme"] == {"style": "dark_glass", "accent": "#A78BFA"}
 
 
@@ -806,7 +811,7 @@ def test_websocket_live_metrics_broadcast_authenticated_only():
             ws_auth.send_json({"type": "hello", "token": "test-secret", "protocol_version": "0.2"})
             welcome = ws_auth.receive_json()
             assert welcome["type"] == "welcome"
-            assert welcome["protocol_version"] == "0.7"
+            assert welcome["protocol_version"] == "0.8"
             assert ws_auth.receive_json()["type"] == "agy_usage"
 
             with client.websocket_connect("/ws") as ws_unauth:
@@ -1183,7 +1188,7 @@ def test_websocket_live_ai_sessions_broadcast_authenticated_only():
             ws_auth.send_json({"type": "hello", "token": "test-secret", "protocol_version": "0.4"})
             welcome = ws_auth.receive_json()
             assert welcome["type"] == "welcome"
-            assert welcome["protocol_version"] == "0.7"
+            assert welcome["protocol_version"] == "0.8"
             assert ws_auth.receive_json()["type"] == "agy_usage"
 
             with client.websocket_connect("/ws") as ws_unauth:
@@ -1254,7 +1259,7 @@ def test_legacy_config_without_kind_or_children_loads_displays_and_executes(tmp_
     with local.websocket_connect("/ws") as ws:
         ws.send_json({"type": "hello", "token": "legacy-v05-token", "protocol_version": "0.5"})
         welcome = ws.receive_json()
-        assert welcome["protocol_version"] == "0.7"
+        assert welcome["protocol_version"] == "0.8"
         assert ws.receive_json()["type"] == "agy_usage"
         assert welcome["buttons"] == [
             {"id": "browser", "kind": "action", "label": "Browser", "icon": "🌐", "color": "#2563EB"},
@@ -1359,7 +1364,7 @@ def test_folder_config_sanitizes_ws_display_executes_children_and_blocks_folder_
     with local.websocket_connect("/ws") as ws:
         ws.send_json({"type": "hello", "token": "folder-secret-token", "protocol_version": "0.6"})
         welcome = ws.receive_json()
-        assert welcome["protocol_version"] == "0.7"
+        assert welcome["protocol_version"] == "0.8"
         assert ws.receive_json()["type"] == "agy_usage"
 
         assert welcome["buttons"] == [

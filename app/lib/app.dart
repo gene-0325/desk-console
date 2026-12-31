@@ -5,6 +5,7 @@ import 'package:desk_console/services/icon_cache_service.dart';
 import 'package:desk_console/services/settings_storage.dart';
 import 'package:desk_console/services/ws_client.dart';
 import 'package:desk_console/ui/screens/console_screen.dart';
+import 'package:desk_console/ui/widgets/approval_overlay.dart';
 import 'package:desk_console/ui/widgets/glass_surface.dart';
 import 'package:desk_console/utils/color_utils.dart';
 
@@ -125,7 +126,7 @@ class _DeskConsoleAppState extends State<DeskConsoleApp>
                 IgnorePointer(
                   child: AnimatedOpacity(
                     key: const Key('night_dim_overlay'),
-                    opacity: _controller.nightDimEnabled
+                    opacity: _controller.effectiveNightDimEnabled
                         ? DeskConsoleApp.nightDimOverlayOpacity
                         : 0.0,
                     duration: const Duration(milliseconds: 220),
@@ -133,6 +134,14 @@ class _DeskConsoleAppState extends State<DeskConsoleApp>
                     child: const ColoredBox(color: Colors.black),
                   ),
                 ),
+                if (_controller.hasActiveApproval)
+                  Positioned.fill(
+                    child: ApprovalOverlay(
+                      controller: _controller,
+                      accentColor: accentColor,
+                      nowProvider: widget.clockNow,
+                    ),
+                  ),
               ],
             );
           },
@@ -141,6 +150,7 @@ class _DeskConsoleAppState extends State<DeskConsoleApp>
             deviceControlService: _deviceControl,
             iconCacheService: widget.iconCacheService,
             clockNow: widget.clockNow,
+            showApprovalOverlay: false,
           ),
         );
       },

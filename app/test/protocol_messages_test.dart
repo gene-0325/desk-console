@@ -6,19 +6,20 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:desk_console/models/connection_config.dart';
 import 'package:desk_console/models/protocol_messages.dart';
 import 'package:desk_console/services/device_control_service.dart';
+import 'package:desk_console/utils/approval_hash.dart';
 import 'package:desk_console/utils/color_utils.dart';
 import 'package:desk_console/utils/format_utils.dart';
 
 void main() {
   group('ProtocolMessages encoding and decoding', () {
-    test('HelloMessage encodes expected v0.7 JSON fields', () {
+    test('HelloMessage encodes expected v0.8 JSON fields', () {
       const hello = HelloMessage(token: 'sample-test-token');
       final decoded = jsonDecode(hello.toJsonString()) as Map<String, dynamic>;
 
       expect(decoded['type'], 'hello');
       expect(decoded['token'], 'sample-test-token');
       expect(decoded['app_version'], '0.1.0');
-      expect(decoded['protocol_version'], '0.7');
+      expect(decoded['protocol_version'], '0.8');
     });
 
     test('WelcomeMessage parses buttons without theme (v0.2 backward-compat)',
@@ -1134,6 +1135,186 @@ void main() {
       expect(unknown.level, isNull);
       expect(unknown.state, BatteryChargingState.unknown);
       expect(unknown.statusLabel, '未知');
+    });
+  });
+
+  group('Protocol v0.8 approval messages (§13)', () {
+    const crossLangDigest =
+        '16229871c2e372109fafb220179abd7ddc9a7512bf5bc365d3e255f07c3b43d1';
+
+    test(
+        'parses approval_request with valid canonical hash and clock-skew-resistant remaining time',
+        () {
+      // Simulate phone clock 3 hours ahead of server clock.
+      final localReceiptTime = DateTime.utc(2026, 12, 31, 15, 0, 0);
+      final raw = jsonEncode(<String, Object?>{
+        'type': 'approval_request',
+        'approval_ref': '7f3d2b908c1a4f129a3b1234567890ab',
+        'source': 'orca_worker',
+        'agent': 'antigravity',
+        'session_label': 'desk-console',
+        'kind': 'command',
+        'title': 'Run test: echo',
+        'full_content': 'echo "hello:世界"\nline2',
+        'content_complete': true,
+        'content_sha256': crossLangDigest,
+        'allowed_actions': <String>['deny'],
+        'created_at': '2026-12-31T12:00:00Z',
+        'expires_at': '2026-12-31T12:01:00Z',
+        'server_now': '2026-12-31T12:00:10Z',
+      });
+
+      final parsed = ProtocolParser.parse(raw, now: () => localReceiptTime);
+      expect(parsed, isA<ApprovalRequestMessage>());
+      final msg = parsed! as ApprovalRequestMessage;
+      expect(msg.approvalRef, '7f3d2b908c1a4f129a3b1234567890ab');
+      expect(msg.source, 'orca_worker');
+      expect(msg.agent, 'antigravity');
+      expect(msg.sessionLabel, 'desk-console');
+      expect(msg.kind, 'command');
+      expect(msg.title, 'Run test: echo');
+      expect(msg.fullContent, 'echo "hello:世界"\nline2');
+      expect(msg.contentComplete, isTrue);
+      expect(msg.contentSha256, crossLangDigest);
+      expect(msg.computedContentSha256, crossLangDigest);
+      expect(msg.hashValid, isTrue);
+      expect(msg.allowedActions, <String>['deny']);
+
+      // Server had 50s left (expires_at - server_now); phone clock drift does not break it.
+      expect(msg.initialTtl, const Duration(seconds: 50));
+      expect(msg.totalTtl, const Duration(seconds: 60));
+      expect(
+        msg.remainingAt(localReceiptTime),
+        const Duration(seconds: 50),
+      );
+      expect(
+        msg.remainingAt(localReceiptTime.add(const Duration(seconds: 20))),
+        const Duration(seconds: 30),
+      );
+      expect(
+        msg.remainingAt(localReceiptTime.add(const Duration(seconds: 65))),
+        Duration.zero,
+      );
+    });
+
+    test(
+        'parses approval_request with tampered or malformed content_sha256 as hashValid == false',
+        () {
+      final tamperedContentRaw = jsonEncode(<String, Object?>{
+        'type': 'approval_request',
+        'approval_ref': 'ref-tampered',
+        'source': 'orca_worker',
+        'agent': 'antigravity',
+        'session_label': 'desk-console',
+        'kind': 'command',
+        'title': 'Run test: echo',
+        'full_content': 'rm -rf /',
+        'content_complete': true,
+        'content_sha256': crossLangDigest,
+        'allowed_actions': <String>['deny'],
+        'created_at': '2026-12-31T12:00:00Z',
+        'expires_at': '2026-12-31T12:01:00Z',
+        'server_now': '2026-12-31T12:00:00Z',
+      });
+      final parsedTampered = ProtocolParser.parse(tamperedContentRaw);
+      expect(parsedTampered, isA<ApprovalRequestMessage>());
+      expect((parsedTampered! as ApprovalRequestMessage).hashValid, isFalse);
+
+      // Uppercase or malformed hex also fails verification without dropping message.
+      final uppercaseHashRaw = jsonEncode(<String, Object?>{
+        'type': 'approval_request',
+        'approval_ref': 'ref-upper',
+        'source': 'orca_worker',
+        'agent': 'antigravity',
+        'session_label': 'desk-console',
+        'kind': 'command',
+        'title': 'Run test: echo',
+        'full_content': 'echo "hello:世界"\nline2',
+        'content_complete': true,
+        'content_sha256': crossLangDigest.toUpperCase(),
+        'allowed_actions': <String>['deny'],
+        'created_at': '2026-12-31T12:00:00Z',
+        'expires_at': '2026-12-31T12:01:00Z',
+        'server_now': '2026-12-31T12:00:00Z',
+      });
+      final parsedUpper = ProtocolParser.parse(uppercaseHashRaw);
+      expect(parsedUpper, isA<ApprovalRequestMessage>());
+      expect((parsedUpper! as ApprovalRequestMessage).hashValid, isFalse);
+    });
+
+    test('ApprovalDecisionMessage strictly serializes decision: deny only', () {
+      const decision = ApprovalDecisionMessage(
+        requestId: 'req-deny-01',
+        approvalRef: 'ref-001',
+        contentSha256: crossLangDigest,
+      );
+      final decoded =
+          jsonDecode(decision.toJsonString()) as Map<String, Object?>;
+      expect(decoded, <String, Object?>{
+        'type': 'approval_decision',
+        'request_id': 'req-deny-01',
+        'approval_ref': 'ref-001',
+        'decision': 'deny',
+        'content_sha256': crossLangDigest,
+        'reason': 'Denied from desk-console',
+      });
+      expect(
+        ProtocolParser.parse(decision.toJsonString()),
+        equals(decision),
+      );
+
+      // Stage A parser must reject non-deny decision payloads.
+      final allowRaw = jsonEncode(<String, Object?>{
+        'type': 'approval_decision',
+        'request_id': 'req-allow-01',
+        'approval_ref': 'ref-001',
+        'decision': 'allow',
+        'content_sha256': crossLangDigest,
+        'reason': 'nope',
+      });
+      expect(ProtocolParser.parse(allowRaw), isNull);
+    });
+
+    test('parses approval_result and approval_resolved messages accurately', () {
+      final resultRaw = jsonEncode(<String, Object?>{
+        'type': 'approval_result',
+        'request_id': 'req-deny-01',
+        'approval_ref': 'ref-001',
+        'ok': true,
+        'outcome': ApprovalOutcome.denied,
+        'message': 'Deny decision recorded and forwarded',
+      });
+      final parsedResult = ProtocolParser.parse(resultRaw);
+      expect(parsedResult, isA<ApprovalResultMessage>());
+      final result = parsedResult! as ApprovalResultMessage;
+      expect(result.requestId, 'req-deny-01');
+      expect(result.approvalRef, 'ref-001');
+      expect(result.ok, isTrue);
+      expect(result.outcome, ApprovalOutcome.denied);
+      expect(result.message, 'Deny decision recorded and forwarded');
+      expect(ProtocolParser.parse(result.toJsonString()), equals(result));
+
+      final resolvedRaw = jsonEncode(<String, Object?>{
+        'type': 'approval_resolved',
+        'approval_ref': 'ref-001',
+        'outcome': ApprovalOutcome.expired,
+        'resolved_at': '2026-12-31T12:01:00Z',
+        'message': 'Approval request expired; handle on PC',
+      });
+      final parsedResolved = ProtocolParser.parse(resolvedRaw);
+      expect(parsedResolved, isA<ApprovalResolvedMessage>());
+      final resolved = parsedResolved! as ApprovalResolvedMessage;
+      expect(resolved.approvalRef, 'ref-001');
+      expect(resolved.outcome, ApprovalOutcome.expired);
+      expect(resolved.resolvedAt, DateTime.utc(2026, 12, 31, 12, 1, 0));
+      expect(resolved.message, 'Approval request expired; handle on PC');
+      expect(ProtocolParser.parse(resolved.toJsonString()), equals(resolved));
+
+      // Verify ApprovalHash is wired identically via model.
+      expect(
+        ApprovalHash.isValidSha256Hex(crossLangDigest),
+        isTrue,
+      );
     });
   });
 }
