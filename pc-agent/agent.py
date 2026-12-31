@@ -27,13 +27,26 @@ from fastapi.responses import FileResponse, RedirectResponse
 
 from actions import ActionExecutor, clean_path_target, validate_action_url
 from ai_sessions import AiSessionCollector
+from agy_usage import AgyUsageCache
+from icons import (
+    MAX_ICON_BYTES,
+    IconError,
+    cleanup_unreferenced_icons,
+    collect_referenced_icons,
+    delete_icon_file,
+    is_valid_icon_filename,
+    mime_type_for_icon_filename,
+    resolve_icon_path,
+    save_icon_bytes,
+)
 from metrics import MetricsCollector
 
 BASE_DIR = Path(__file__).resolve().parent
 ADMIN_DIR = (BASE_DIR.parent / "admin").resolve()
+ICONS_DIR = BASE_DIR / "icons"
 CONFIG_PATH = BASE_DIR / "config.yaml"
 EXAMPLE_PATH = BASE_DIR / "config.example.yaml"
-PROTOCOL_VERSION = "0.4"
+PROTOCOL_VERSION = "0.7"
 SERVER_VERSION = "0.2.0"
 
 DEFAULT_THEME: dict[str, str] = {
@@ -42,6 +55,8 @@ DEFAULT_THEME: dict[str, str] = {
 }
 PLACEHOLDER_TOKENS = {"", "REPLACE_ON_FIRST_RUN", "CHANGE_ME_RANDOM_TOKEN"}
 HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+VALID_BUTTON_KINDS = {"action", "folder"}
+MAX_FOLDER_CHILDREN = 11
 VALID_ACTION_TYPES = {"launch", "url", "folder"}
 VALID_BROWSE_MODES = {"file", "folder", "all"}
 MAX_BACKUPS = 5
@@ -118,6 +133,26 @@ def _require_localhost(request: Request) -> None:
         raise HTTPException(status_code=403, detail="Admin API is only accessible from localhost")
 
 
+def _require_loopback_or_bearer(request: Request, expected_token: str) -> None:
+    """Allow loopback previews directly; require constant-time Bearer token for LAN requests."""
+    if local_only(request):
+        return
+    auth_header = request.headers.get("authorization", "")
+    scheme, _, credential = auth_header.partition(" ")
+    if (
+        scheme.lower() != "bearer"
+        or not credential
+        or not expected_token
+        or not hmac.compare_digest(credential, expected_token)
+    ):
+        logger.warning("Unauthorized icon request from non-loopback client")
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
 def normalize_theme(raw_theme: Any, *, strict: bool = False) -> dict[str, str]:
     """Normalize or validate the Protocol v0.3 theme object."""
     if raw_theme is None:
@@ -146,14 +181,61 @@ def normalize_theme(raw_theme: Any, *, strict: bool = False) -> dict[str, str]:
     return {"style": style, "accent": accent}
 
 
-def _normalize_loaded_button(item: dict[str, Any]) -> dict[str, Any]:
-    """Normalize a config button (nested or legacy flat/list-target) into canonical shape."""
+def _normalize_icon_image(raw: Any) -> str | None:
+    if raw is None or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    return cleaned if cleaned else None
+
+
+def _normalize_loaded_button(item: dict[str, Any], *, allow_folder: bool = True) -> dict[str, Any]:
+    """Normalize a config button or folder (nested or legacy flat/list-target) into canonical shape."""
+    raw_kind = item.get("kind")
+    if raw_kind is None or (isinstance(raw_kind, str) and not raw_kind.strip()):
+        btn_kind = "action"
+    elif isinstance(raw_kind, str):
+        btn_kind = raw_kind.strip()
+    else:
+        raise ValueError("Button kind must be 'action' or 'folder'")
+
+    if btn_kind not in VALID_BUTTON_KINDS:
+        raise ValueError(f"Unsupported button kind: '{btn_kind}'")
+
+    icon_image = _normalize_icon_image(item.get("icon_image"))
+
+    if btn_kind == "folder":
+        if not allow_folder:
+            raise ValueError("Nested folders are not supported; max folder depth is 1")
+        raw_children = item.get("children")
+        if raw_children is None:
+            children_list: list[Any] = []
+        elif isinstance(raw_children, list):
+            children_list = raw_children
+        else:
+            raise ValueError("Folder children must be a list")
+        children = [
+            _normalize_loaded_button(child, allow_folder=False)
+            for child in children_list
+            if isinstance(child, dict)
+        ]
+        folder_btn: dict[str, Any] = {
+            "id": str(item.get("id", "")),
+            "kind": "folder",
+            "label": str(item.get("label", "")),
+            "icon": str(item.get("icon", "")),
+            "color": str(item.get("color", "#2563EB")),
+            "children": children,
+        }
+        if icon_image is not None:
+            folder_btn["icon_image"] = icon_image
+        return folder_btn
+
     raw_action = item.get("action") if isinstance(item.get("action"), dict) else item
-    kind = str(raw_action.get("type", "launch")).strip()
+    action_type = str(raw_action.get("type", "launch")).strip()
     raw_target = raw_action.get("target", "")
     raw_args = raw_action.get("args")
 
-    if kind == "launch" and isinstance(raw_target, list):
+    if action_type == "launch" and isinstance(raw_target, list):
         parts = [str(x) for x in raw_target if isinstance(x, str) and x.strip()]
         target = parts[0] if parts else ""
         args = parts[1:] if raw_args is None else [str(x) for x in raw_args if isinstance(x, str)]
@@ -161,34 +243,241 @@ def _normalize_loaded_button(item: dict[str, Any]) -> dict[str, Any]:
         target = raw_target if isinstance(raw_target, str) else ""
         args = [str(x) for x in raw_args] if isinstance(raw_args, list) else []
 
-    action: dict[str, Any] = {"type": kind, "target": target}
-    if kind == "launch":
+    action: dict[str, Any] = {"type": action_type, "target": target}
+    if action_type == "launch":
         action["args"] = args
 
-    return {
+    action_btn: dict[str, Any] = {
         "id": str(item.get("id", "")),
+        "kind": "action",
         "label": str(item.get("label", "")),
         "icon": str(item.get("icon", "")),
         "color": str(item.get("color", "#2563EB")),
         "action": action,
     }
+    if icon_image is not None:
+        action_btn["icon_image"] = icon_image
+    return action_btn
 
 
-def _display_buttons(buttons: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """Return display-only button metadata for WebSocket `welcome` / `buttons_updated`."""
-    return [
-        {
+def _display_button(button: dict[str, Any], *, allow_folder: bool = True) -> dict[str, Any]:
+    """Build display-only metadata for a single button or folder (never leaking action/target/args)."""
+    raw_kind = button.get("kind")
+    kind = raw_kind.strip() if isinstance(raw_kind, str) and raw_kind.strip() else "action"
+    icon_image = _normalize_icon_image(button.get("icon_image"))
+    safe_icon_image = icon_image if is_valid_icon_filename(icon_image) else None
+
+    if kind == "folder" and allow_folder:
+        raw_children = button.get("children")
+        children_list = raw_children if isinstance(raw_children, list) else []
+        display_folder: dict[str, Any] = {
             "id": str(button.get("id", "")),
+            "kind": "folder",
             "label": str(button.get("label", "")),
             "icon": str(button.get("icon", "")),
             "color": str(button.get("color", "#2563EB")),
+            "children": [
+                _display_button(child, allow_folder=False)
+                for child in children_list
+                if isinstance(child, dict) and child.get("kind", "action") != "folder"
+            ],
         }
-        for button in buttons
-    ]
+        if safe_icon_image is not None:
+            display_folder["icon_image"] = safe_icon_image
+        return display_folder
+
+    display_action: dict[str, Any] = {
+        "id": str(button.get("id", "")),
+        "kind": "action",
+        "label": str(button.get("label", "")),
+        "icon": str(button.get("icon", "")),
+        "color": str(button.get("color", "#2563EB")),
+    }
+    if safe_icon_image is not None:
+        display_action["icon_image"] = safe_icon_image
+    return display_action
 
 
-def _validate_and_clean_buttons(raw_buttons: Any) -> tuple[list[dict[str, Any]], list[str]]:
-    """Validate `PUT /api/buttons` payload and collect non-blocking path warnings."""
+def _display_buttons(buttons: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return display-only button/folder metadata for WebSocket `welcome` / `buttons_updated`."""
+    return [_display_button(button, allow_folder=True) for button in buttons if isinstance(button, dict)]
+
+
+def _validate_and_clean_button_item(
+    item: Any,
+    idx: int,
+    *,
+    seen_ids: set[str],
+    warnings: list[str],
+    allow_folder: bool,
+    icons_dir: Path | None = None,
+) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise HTTPException(status_code=400, detail=f"Button at index {idx} must be an object")
+
+    raw_id = item.get("id")
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        raise HTTPException(status_code=400, detail=f"Button at index {idx} must have a non-empty id")
+    btn_id = raw_id.strip()
+    if btn_id in seen_ids:
+        raise HTTPException(status_code=400, detail=f"Duplicate button id: '{btn_id}'")
+    seen_ids.add(btn_id)
+
+    raw_kind = item.get("kind")
+    if raw_kind is None:
+        btn_kind = "action"
+    elif isinstance(raw_kind, str) and raw_kind.strip() in VALID_BUTTON_KINDS:
+        btn_kind = raw_kind.strip()
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Button '{btn_id}' has unsupported kind: must be 'action' or 'folder'",
+        )
+
+    if btn_kind == "folder" and not allow_folder:
+        raise HTTPException(
+            status_code=400,
+            detail="Nested folders are not supported; max folder depth is 1",
+        )
+
+    raw_label = item.get("label")
+    if not isinstance(raw_label, str) or not raw_label.strip():
+        raise HTTPException(status_code=400, detail=f"Button '{btn_id}' must have a non-empty label")
+    label = raw_label.strip()
+
+    raw_icon = item.get("icon", "")
+    if not isinstance(raw_icon, str):
+        raise HTTPException(status_code=400, detail=f"Button '{btn_id}' icon must be a string")
+    icon = raw_icon.strip()
+
+    raw_icon_image = item.get("icon_image")
+    icon_image: str | None = None
+    if raw_icon_image is not None:
+        if not isinstance(raw_icon_image, str):
+            raise HTTPException(status_code=400, detail=f"Button '{btn_id}' icon_image must be a string or null")
+        stripped_icon_image = raw_icon_image.strip()
+        if stripped_icon_image:
+            if not is_valid_icon_filename(stripped_icon_image):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Button '{btn_id}' icon_image must be a valid icon filename",
+                )
+            icon_image = stripped_icon_image
+            if icons_dir is not None and not (icons_dir / icon_image).is_file():
+                warnings.append(f"Button '{btn_id}': icon image does not currently exist ({icon_image})")
+
+    raw_color = item.get("color", "#2563EB")
+    if not isinstance(raw_color, str) or not HEX_COLOR_RE.match(raw_color.strip()):
+        raise HTTPException(status_code=400, detail=f"Button '{btn_id}' color must be a valid hex color")
+    color = raw_color.strip().upper()
+
+    if btn_kind == "folder":
+        raw_children = item.get("children", [])
+        if raw_children is None:
+            raw_children = []
+        if not isinstance(raw_children, list):
+            raise HTTPException(status_code=400, detail=f"Folder '{btn_id}' children must be a list")
+        if len(raw_children) > MAX_FOLDER_CHILDREN:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Folder '{btn_id}' can contain at most {MAX_FOLDER_CHILDREN} child buttons",
+            )
+        cleaned_children = [
+            _validate_and_clean_button_item(
+                child,
+                child_idx,
+                seen_ids=seen_ids,
+                warnings=warnings,
+                allow_folder=False,
+                icons_dir=icons_dir,
+            )
+            for child_idx, child in enumerate(raw_children)
+        ]
+        cleaned_folder: dict[str, Any] = {
+            "id": btn_id,
+            "kind": "folder",
+            "label": label,
+            "icon": icon,
+            "color": color,
+            "children": cleaned_children,
+        }
+        if icon_image is not None:
+            cleaned_folder["icon_image"] = icon_image
+        return cleaned_folder
+
+    if "children" in item and item["children"] is not None:
+        raw_children = item["children"]
+        if not isinstance(raw_children, list) or len(raw_children) > 0:
+            if not allow_folder:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Nested folders are not supported; max folder depth is 1",
+                )
+            raise HTTPException(
+                status_code=400,
+                detail=f"Action button '{btn_id}' cannot contain children",
+            )
+
+    raw_action = item.get("action")
+    if not isinstance(raw_action, dict):
+        raise HTTPException(status_code=400, detail=f"Button '{btn_id}' must have an action object")
+
+    action_type = raw_action.get("type")
+    if not isinstance(action_type, str) or action_type not in VALID_ACTION_TYPES:
+        raise HTTPException(status_code=400, detail=f"Button '{btn_id}' has unsupported action type")
+
+    raw_target = raw_action.get("target")
+    if not isinstance(raw_target, str) or not raw_target.strip():
+        raise HTTPException(status_code=400, detail=f"Button '{btn_id}' action target must be non-empty")
+    target = raw_target.strip()
+
+    action: dict[str, Any] = {"type": action_type, "target": target}
+    if action_type == "url":
+        url_error = validate_action_url(target)
+        if url_error is not None:
+            raise HTTPException(status_code=400, detail=f"Button '{btn_id}' {url_error}")
+    elif action_type == "launch":
+        target = clean_path_target(target)
+        if not target:
+            raise HTTPException(status_code=400, detail=f"Button '{btn_id}' action target must be non-empty")
+        action["target"] = target
+        raw_args = raw_action.get("args", [])
+        if raw_args is None:
+            args_list: list[str] = []
+        elif isinstance(raw_args, list) and all(isinstance(arg, str) for arg in raw_args):
+            args_list = list(raw_args)
+        else:
+            raise HTTPException(status_code=400, detail=f"Button '{btn_id}' launch args must be a list of strings")
+        action["args"] = args_list
+        if ("\\" in target or "/" in target or ":" in target) and not Path(target).exists():
+            warnings.append(f"Button '{btn_id}': launch target path does not currently exist ({target})")
+    elif action_type == "folder":
+        target = clean_path_target(target)
+        if not target:
+            raise HTTPException(status_code=400, detail=f"Button '{btn_id}' action target must be non-empty")
+        action["target"] = target
+        if not Path(target).is_dir():
+            warnings.append(f"Button '{btn_id}': folder path does not currently exist ({target})")
+
+    cleaned_action: dict[str, Any] = {
+        "id": btn_id,
+        "kind": "action",
+        "label": label,
+        "icon": icon,
+        "color": color,
+        "action": action,
+    }
+    if icon_image is not None:
+        cleaned_action["icon_image"] = icon_image
+    return cleaned_action
+
+
+def _validate_and_clean_buttons(
+    raw_buttons: Any,
+    *,
+    icons_dir: Path | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Validate `PUT /api/buttons` payload (actions and depth-1 folders) and collect non-blocking path warnings."""
     if not isinstance(raw_buttons, list):
         raise HTTPException(status_code=400, detail="buttons must be a list")
 
@@ -197,81 +486,15 @@ def _validate_and_clean_buttons(raw_buttons: Any) -> tuple[list[dict[str, Any]],
     seen_ids: set[str] = set()
 
     for idx, item in enumerate(raw_buttons):
-        if not isinstance(item, dict):
-            raise HTTPException(status_code=400, detail=f"Button at index {idx} must be an object")
-
-        raw_id = item.get("id")
-        if not isinstance(raw_id, str) or not raw_id.strip():
-            raise HTTPException(status_code=400, detail=f"Button at index {idx} must have a non-empty id")
-        btn_id = raw_id.strip()
-        if btn_id in seen_ids:
-            raise HTTPException(status_code=400, detail=f"Duplicate button id: '{btn_id}'")
-        seen_ids.add(btn_id)
-
-        raw_label = item.get("label")
-        if not isinstance(raw_label, str) or not raw_label.strip():
-            raise HTTPException(status_code=400, detail=f"Button '{btn_id}' must have a non-empty label")
-        label = raw_label.strip()
-
-        raw_icon = item.get("icon", "")
-        if not isinstance(raw_icon, str):
-            raise HTTPException(status_code=400, detail=f"Button '{btn_id}' icon must be a string")
-        icon = raw_icon.strip()
-
-        raw_color = item.get("color", "#2563EB")
-        if not isinstance(raw_color, str) or not HEX_COLOR_RE.match(raw_color.strip()):
-            raise HTTPException(status_code=400, detail=f"Button '{btn_id}' color must be a valid hex color")
-        color = raw_color.strip().upper()
-
-        raw_action = item.get("action")
-        if not isinstance(raw_action, dict):
-            raise HTTPException(status_code=400, detail=f"Button '{btn_id}' must have an action object")
-
-        kind = raw_action.get("type")
-        if not isinstance(kind, str) or kind not in VALID_ACTION_TYPES:
-            raise HTTPException(status_code=400, detail=f"Button '{btn_id}' has unsupported action type")
-
-        raw_target = raw_action.get("target")
-        if not isinstance(raw_target, str) or not raw_target.strip():
-            raise HTTPException(status_code=400, detail=f"Button '{btn_id}' action target must be non-empty")
-        target = raw_target.strip()
-
-        action: dict[str, Any] = {"type": kind, "target": target}
-        if kind == "url":
-            url_error = validate_action_url(target)
-            if url_error is not None:
-                raise HTTPException(status_code=400, detail=f"Button '{btn_id}' {url_error}")
-        elif kind == "launch":
-            target = clean_path_target(target)
-            if not target:
-                raise HTTPException(status_code=400, detail=f"Button '{btn_id}' action target must be non-empty")
-            action["target"] = target
-            raw_args = raw_action.get("args", [])
-            if raw_args is None:
-                args_list: list[str] = []
-            elif isinstance(raw_args, list) and all(isinstance(arg, str) for arg in raw_args):
-                args_list = list(raw_args)
-            else:
-                raise HTTPException(status_code=400, detail=f"Button '{btn_id}' launch args must be a list of strings")
-            action["args"] = args_list
-            if ("\\" in target or "/" in target or ":" in target) and not Path(target).exists():
-                warnings.append(f"Button '{btn_id}': launch target path does not currently exist ({target})")
-        elif kind == "folder":
-            target = clean_path_target(target)
-            if not target:
-                raise HTTPException(status_code=400, detail=f"Button '{btn_id}' action target must be non-empty")
-            action["target"] = target
-            if not Path(target).is_dir():
-                warnings.append(f"Button '{btn_id}': folder path does not currently exist ({target})")
-
         cleaned.append(
-            {
-                "id": btn_id,
-                "label": label,
-                "icon": icon,
-                "color": color,
-                "action": action,
-            }
+            _validate_and_clean_button_item(
+                item,
+                idx,
+                seen_ids=seen_ids,
+                warnings=warnings,
+                allow_folder=True,
+                icons_dir=icons_dir,
+            )
         )
 
     return cleaned, warnings
@@ -402,6 +625,8 @@ def create_app(
     metrics_interval: float = 1.0,
     ai_session_collector: AiSessionCollector | None = None,
     ai_sessions_interval: float = 5.0,
+    agy_usage_cache: AgyUsageCache | None = None,
+    icons_dir: Path | None = None,
 ) -> FastAPI:
     # Ensure in-memory config fields are normalized even for minimal test configs.
     server = dict(config.get("server") or {})
@@ -417,12 +642,29 @@ def create_app(
         _normalize_loaded_button(b) for b in config.get("buttons", []) if isinstance(b, dict)
     ]
 
+    if icons_dir is not None:
+        resolved_icons_dir = Path(icons_dir)
+    elif config.get("_icons_dir"):
+        resolved_icons_dir = Path(config["_icons_dir"])
+    elif config.get("_config_path"):
+        resolved_icons_dir = Path(config["_config_path"]).parent / "icons"
+    else:
+        resolved_icons_dir = ICONS_DIR
+
     action_executor = executor or ActionExecutor(config["buttons"])
     manager = ConnectionManager()
     collector = metrics_collector if metrics_collector is not None else MetricsCollector()
     interval = max(0.001, float(metrics_interval))
     ai_collector = ai_session_collector if ai_session_collector is not None else AiSessionCollector()
     ai_interval = max(0.001, float(ai_sessions_interval))
+    usage_cache = agy_usage_cache if agy_usage_cache is not None else AgyUsageCache()
+    usage_refresh_lock = asyncio.Lock()
+
+    async def _refresh_usage(*, force: bool = False) -> bool:
+        async with usage_refresh_lock:
+            if not force and not usage_cache.needs_auto_refresh():
+                return usage_cache.last_ok
+            return await asyncio.to_thread(usage_cache.fetch_now)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -465,14 +707,25 @@ def create_app(
                 except Exception:
                     logger.exception("Error in background ai_sessions broadcast loop")
 
+        async def _agy_usage_loop() -> None:
+            while True:
+                if not manager.count:
+                    await manager.wait_for_client()
+                if manager.count and usage_cache.needs_auto_refresh():
+                    await _refresh_usage()
+                    if manager.count:
+                        await manager.broadcast(usage_cache.payload())
+                await manager.wait_interval_or_join(1.0)
+
         metrics_task = asyncio.create_task(_metrics_loop())
         ai_sessions_task = asyncio.create_task(_ai_sessions_loop())
+        agy_usage_task = asyncio.create_task(_agy_usage_loop())
         try:
             yield
         finally:
-            for bg_task in (metrics_task, ai_sessions_task):
+            for bg_task in (metrics_task, ai_sessions_task, agy_usage_task):
                 bg_task.cancel()
-            for bg_task in (metrics_task, ai_sessions_task):
+            for bg_task in (metrics_task, ai_sessions_task, agy_usage_task):
                 try:
                     await bg_task
                 except asyncio.CancelledError:
@@ -484,6 +737,8 @@ def create_app(
     app.state.connections = manager
     app.state.metrics_collector = collector
     app.state.ai_session_collector = ai_collector
+    app.state.agy_usage_cache = usage_cache
+    app.state.icons_dir = resolved_icons_dir
 
     @app.get("/admin", include_in_schema=False)
     async def admin_redirect(request: Request) -> RedirectResponse:
@@ -522,18 +777,24 @@ def create_app(
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="Request body must be a JSON object")
 
-        clean_buttons, warnings = _validate_and_clean_buttons(payload.get("buttons"))
+        clean_buttons, warnings = _validate_and_clean_buttons(
+            payload.get("buttons"),
+            icons_dir=resolved_icons_dir,
+        )
         if "theme" in payload:
             clean_theme = normalize_theme(payload.get("theme"), strict=True)
         else:
             clean_theme = normalize_theme(config.get("theme"), strict=False)
 
+        previous_buttons = list(config["buttons"])
         cfg_path = Path(config.get("_config_path", CONFIG_PATH))
         _persist_config_atomically(cfg_path, config["server"], clean_theme, clean_buttons)
 
         config["buttons"] = clean_buttons
         config["theme"] = clean_theme
         action_executor.update_buttons(clean_buttons)
+
+        cleanup_unreferenced_icons(resolved_icons_dir, previous_buttons, clean_buttons)
 
         notified = await manager.broadcast(
             {
@@ -549,6 +810,83 @@ def create_app(
             "warnings": warnings,
             "notified_clients": notified,
         }
+
+    @app.post("/api/icons")
+    async def upload_icon(request: Request) -> dict[str, Any]:
+        _require_localhost(request)
+        raw_content_length = request.headers.get("content-length")
+        if raw_content_length is not None:
+            try:
+                if int(raw_content_length) > MAX_ICON_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Icon file exceeds maximum size of {MAX_ICON_BYTES} bytes",
+                    )
+            except ValueError:
+                pass
+
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_ICON_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Icon file exceeds maximum size of {MAX_ICON_BYTES} bytes",
+                )
+            chunks.append(chunk)
+        data = b"".join(chunks)
+
+        try:
+            filename, parsed = save_icon_bytes(resolved_icons_dir, data)
+        except IconError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+        return {
+            "ok": True,
+            "filename": filename,
+            "url": f"/icons/{filename}",
+            "mime_type": parsed.mime_type,
+            "width": parsed.width,
+            "height": parsed.height,
+            "size_bytes": parsed.size_bytes,
+        }
+
+    @app.delete("/api/icons/{filename:path}")
+    async def delete_icon(request: Request, filename: str) -> dict[str, Any]:
+        _require_localhost(request)
+        if not is_valid_icon_filename(filename):
+            raise HTTPException(status_code=400, detail="Invalid icon filename")
+        if filename in collect_referenced_icons(config["buttons"]):
+            raise HTTPException(
+                status_code=409,
+                detail="Icon is currently referenced by saved buttons",
+            )
+        try:
+            deleted = delete_icon_file(resolved_icons_dir, filename)
+        except IconError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        return {"ok": True, "deleted": deleted}
+
+    @app.get("/icons/{filename:path}")
+    async def get_icon(request: Request, filename: str) -> FileResponse:
+        expected_token = str(config.get("server", {}).get("token") or config.get("token") or "")
+        _require_loopback_or_bearer(request, expected_token)
+        try:
+            target = resolve_icon_path(resolved_icons_dir, filename)
+            media_type = mime_type_for_icon_filename(filename)
+        except IconError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Icon not found")
+        return FileResponse(
+            target,
+            media_type=media_type,
+            headers={
+                "Cache-Control": "public, max-age=31536000, immutable",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @app.get("/api/browse")
     async def browse(request: Request, path: str = "", mode: str = "all") -> dict[str, Any]:
@@ -646,6 +984,17 @@ def create_app(
                     "theme": config["theme"],
                 }
             )
+            if not usage_cache.needs_auto_refresh():
+                await websocket.send_json(usage_cache.payload())
+            else:
+                async def initial_usage() -> None:
+                    await _refresh_usage()
+                    if websocket in manager.clients:
+                        try:
+                            await websocket.send_json(usage_cache.payload())
+                        except Exception:
+                            manager.remove(websocket)
+                asyncio.create_task(initial_usage())
 
             while True:
                 try:
@@ -689,6 +1038,35 @@ def create_app(
                     if error_code:
                         result["error_code"] = error_code
                     await websocket.send_json(result)
+                elif message.get("type") == "refresh_agy_usage":
+                    request_id = message.get("request_id") if isinstance(message.get("request_id"), str) else ""
+                    remaining = usage_cache.cooldown_remaining()
+                    if remaining > 0:
+                        await websocket.send_json(
+                            {
+                                "type": "agy_usage_refresh_result",
+                                "request_id": request_id,
+                                "ok": False,
+                                "error_code": "COOLDOWN",
+                                "cooldown_remaining_seconds": remaining,
+                                "message": f"Refresh on cooldown ({remaining}s remaining)",
+                            }
+                        )
+                    else:
+                        usage_cache.cooldown_until = usage_cache.time() + 30.0
+                        ok = await _refresh_usage(force=True)
+                        await manager.broadcast(usage_cache.payload())
+                        cooldown_left = usage_cache.cooldown_remaining()
+                        result = {
+                            "type": "agy_usage_refresh_result",
+                            "request_id": request_id,
+                            "ok": ok,
+                            "cooldown_remaining_seconds": cooldown_left,
+                            "message": "Usage refreshed" if ok else (usage_cache.last_error or "Usage refresh failed"),
+                        }
+                        if not ok:
+                            result["error_code"] = "REFRESH_FAILED"
+                        await websocket.send_json(result)
                 else:
                     await websocket.send_json(
                         {"type": "error", "error_code": "INVALID_MESSAGE", "message": "Unsupported message type"}

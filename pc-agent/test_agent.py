@@ -20,6 +20,7 @@ from ai_sessions import (
     OrcaCliProvider,
 )
 from metrics import MetricsCollector
+from agy_usage import AgyUsageCache
 
 
 class FakePlatform:
@@ -112,18 +113,21 @@ def test_m1_legacy_config_upgrade_preserves_token(tmp_path):
 def test_valid_hello_sends_welcome_v03_and_action_result():
     platform = FakePlatform()
     cfg = sample_config()
-    client = TestClient(create_app(cfg, ActionExecutor(cfg["buttons"], platform)))
+    usage = AgyUsageCache(fetch=lambda: [], time_fn=time.monotonic)
+    usage.fetch_now()
+    client = TestClient(create_app(cfg, ActionExecutor(cfg["buttons"], platform), agy_usage_cache=usage))
     with client.websocket_connect("/ws") as websocket:
         websocket.send_json(
             {"type": "hello", "token": "test-secret", "app_version": "0.2.0", "protocol_version": "0.3"}
         )
         welcome = websocket.receive_json()
         assert welcome["type"] == "welcome"
-        assert welcome["protocol_version"] == "0.4"
+        assert welcome["protocol_version"] == "0.7"
+        assert websocket.receive_json()["type"] == "agy_usage"
         assert welcome["theme"] == DEFAULT_THEME
         assert welcome["buttons"] == [
-            {"id": "editor", "label": "Editor", "icon": "📝", "color": "#123456"},
-            {"id": "site", "label": "Site", "icon": "🌐", "color": "#2563EB"},
+            {"id": "editor", "kind": "action", "label": "Editor", "icon": "📝", "color": "#123456"},
+            {"id": "site", "kind": "action", "label": "Site", "icon": "🌐", "color": "#2563EB"},
         ]
         websocket.send_json({"type": "action", "request_id": "req-1", "action_id": "editor"})
         assert websocket.receive_json() == {
@@ -148,10 +152,13 @@ def test_bad_token_is_rejected_with_4001():
 def test_unknown_action_never_runs_and_ping_gets_pong():
     platform = FakePlatform()
     cfg = sample_config()
-    client = TestClient(create_app(cfg, ActionExecutor(cfg["buttons"], platform)))
+    usage = AgyUsageCache(fetch=lambda: [], time_fn=time.monotonic)
+    usage.fetch_now()
+    client = TestClient(create_app(cfg, ActionExecutor(cfg["buttons"], platform), agy_usage_cache=usage))
     with client.websocket_connect("/ws") as websocket:
         websocket.send_json({"type": "hello", "token": "test-secret"})
         websocket.receive_json()
+        assert websocket.receive_json()["type"] == "agy_usage"
         websocket.send_json({"type": "action", "request_id": "req-2", "action_id": "missing"})
         result = websocket.receive_json()
         assert result["error_code"] == "UNKNOWN_ACTION"
@@ -265,7 +272,9 @@ def test_api_buttons_get_put_validation_backup_persistence_and_ws_sync(tmp_path)
     )
     loaded = load_config(cfg_path, Path(__file__).with_name("config.example.yaml"))
     platform = FakePlatform()
-    app = create_app(loaded, ActionExecutor(loaded["buttons"], platform))
+    usage = AgyUsageCache(fetch=lambda: [], time_fn=time.monotonic)
+    usage.fetch_now()
+    app = create_app(loaded, ActionExecutor(loaded["buttons"], platform), agy_usage_cache=usage)
     local = TestClient(app, client=("127.0.0.1", 2222))
 
     # GET /api/buttons never leaks token
@@ -314,6 +323,7 @@ def test_api_buttons_get_put_validation_backup_persistence_and_ws_sync(tmp_path)
     with local.websocket_connect("/ws") as ws:
         ws.send_json({"type": "hello", "token": "super-secret-token", "protocol_version": "0.3"})
         ws.receive_json()
+        assert ws.receive_json()["type"] == "agy_usage"
         assert local.get("/api/buttons").json()["connected_clients"] == 1
 
         r_put = local.put("/api/buttons", json=payload)
@@ -330,9 +340,9 @@ def test_api_buttons_get_put_validation_backup_persistence_and_ws_sync(tmp_path)
         assert pushed == {
             "type": "buttons_updated",
             "buttons": [
-                {"id": "code", "label": "Code", "icon": "💻", "color": "#007ACC"},
-                {"id": "empty_args_app", "label": "Notepad", "icon": "📝", "color": "#7C3AED"},
-                {"id": "missing_folder", "label": "Missing", "icon": "📁", "color": "#D97706"},
+                {"id": "code", "kind": "action", "label": "Code", "icon": "💻", "color": "#007ACC"},
+                {"id": "empty_args_app", "kind": "action", "label": "Notepad", "icon": "📝", "color": "#7C3AED"},
+                {"id": "missing_folder", "kind": "action", "label": "Missing", "icon": "📁", "color": "#D97706"},
             ],
             "theme": {"style": "dark_glass", "accent": "#A78BFA"},
         }
@@ -773,7 +783,9 @@ def test_websocket_live_metrics_broadcast_authenticated_only():
             }
 
     mock_collector = MockCollector()
-    app = create_app(sample_config(), metrics_collector=mock_collector, metrics_interval=0.05)
+    usage = AgyUsageCache(fetch=lambda: [], time_fn=time.monotonic)
+    usage.fetch_now()
+    app = create_app(sample_config(), metrics_collector=mock_collector, metrics_interval=0.05, agy_usage_cache=usage)
 
     with TestClient(app) as client:
         # When no authenticated clients are connected, collector should stay idle.
@@ -794,7 +806,8 @@ def test_websocket_live_metrics_broadcast_authenticated_only():
             ws_auth.send_json({"type": "hello", "token": "test-secret", "protocol_version": "0.2"})
             welcome = ws_auth.receive_json()
             assert welcome["type"] == "welcome"
-            assert welcome["protocol_version"] == "0.4"
+            assert welcome["protocol_version"] == "0.7"
+            assert ws_auth.receive_json()["type"] == "agy_usage"
 
             with client.websocket_connect("/ws") as ws_unauth:
                 metrics_msg = ws_auth.receive_json()
@@ -827,14 +840,14 @@ def test_orca_cli_provider_state_mapping_sorting_and_strict_sanitization():
                     "orcaSessionId": "sess-1",
                     "agent": "Antigravity",
                     "state": "working",
-                    "workspace": "C:\\Users\\SecretUser\\Documents\\proj-alpha",
-                    "worktreeId": "id::C:\\Users\\SecretUser\\Documents\\proj-alpha",
+                    "workspace": "D:\\Home\\SecretUser\\Documents\\proj-alpha",
+                    "worktreeId": "id::D:\\Home\\SecretUser\\Documents\\proj-alpha",
                     "title": "Top Secret Prompt Title",
                     "prompt": "Here is my secret API key sk-12345",
                     "lastAssistantMessage": "Do not leak this reply",
                     "preview": "Secret preview text",
                     "comment": "Private comment",
-                    "path": "C:\\Users\\SecretUser\\secret.txt",
+                    "path": "D:\\Home\\SecretUser\\secret.txt",
                     "toolInput": {"cmd": "secret"},
                     "csrfToken": "csrf-secret",
                     "updatedAt": int((now_sec - 30) * 1000),
@@ -957,7 +970,7 @@ def test_codex_local_provider_rollout_parsing_quota_and_deduplication(tmp_path):
             {
                 "timestamp": "2024-12-30T06:15:00Z",
                 "type": "session_meta",
-                "payload": {"id": "s1", "cwd": "C:\\Users\\PrivateName\\code\\desk-console"},
+                "payload": {"id": "s1", "cwd": "D:\\Home\\PrivateName\\code\\desk-console"},
             }
         ),
         json.dumps(
@@ -1130,7 +1143,7 @@ def test_websocket_live_ai_sessions_broadcast_authenticated_only():
                 "timestamp": 1_735_539_600_000 + self.calls * 1000,
                 "sessions": [
                     {
-                        "agent": "antigravity",
+                        "agent": "codex",
                         "workspace": "phone-desktop-control",
                         "state": "working",
                         "last_activity_at": "2026-12-30T06:15:00Z",
@@ -1141,11 +1154,14 @@ def test_websocket_live_ai_sessions_broadcast_authenticated_only():
             }
 
     mock_ai = MockAiCollector()
+    usage = AgyUsageCache(fetch=lambda: [], time_fn=time.monotonic)
+    usage.fetch_now()
     app = create_app(
         sample_config(),
         metrics_interval=10.0,
         ai_session_collector=mock_ai,
         ai_sessions_interval=0.05,
+        agy_usage_cache=usage,
     )
 
     with TestClient(app) as client:
@@ -1167,7 +1183,8 @@ def test_websocket_live_ai_sessions_broadcast_authenticated_only():
             ws_auth.send_json({"type": "hello", "token": "test-secret", "protocol_version": "0.4"})
             welcome = ws_auth.receive_json()
             assert welcome["type"] == "welcome"
-            assert welcome["protocol_version"] == "0.4"
+            assert welcome["protocol_version"] == "0.7"
+            assert ws_auth.receive_json()["type"] == "agy_usage"
 
             with client.websocket_connect("/ws") as ws_unauth:
                 msg = ws_auth.receive_json()
@@ -1175,7 +1192,7 @@ def test_websocket_live_ai_sessions_broadcast_authenticated_only():
                 assert msg["note"] == NOTE_NO_QUOTA
                 assert msg["sessions"] == [
                     {
-                        "agent": "antigravity",
+                    "agent": "codex",
                         "workspace": "phone-desktop-control",
                         "state": "working",
                         "last_activity_at": "2026-12-30T06:15:00Z",
@@ -1188,3 +1205,561 @@ def test_websocket_live_ai_sessions_broadcast_authenticated_only():
                 with pytest.raises(Exception) as exc_info2:
                     ws_unauth.receive_json()
                 assert getattr(exc_info2.value, "code", None) == 4001
+
+
+def test_legacy_config_without_kind_or_children_loads_displays_and_executes(tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "server": {"host": "0.0.0.0", "port": 8765, "token": "legacy-v05-token"},
+                "theme": DEFAULT_THEME,
+                "buttons": [
+                    {
+                        "id": "browser",
+                        "label": "Browser",
+                        "icon": "🌐",
+                        "color": "#2563EB",
+                        "action": {"type": "url", "target": "https://example.com"},
+                    },
+                    {
+                        "id": "docs_dir",
+                        "label": "Docs",
+                        "icon": "📁",
+                        "color": "#16A34A",
+                        "action": {"type": "folder", "target": str(tmp_path)},
+                    },
+                ],
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_config(cfg_path, Path(__file__).with_name("config.example.yaml"))
+    assert [b["kind"] for b in loaded["buttons"]] == ["action", "action"]
+    assert loaded["buttons"][1]["action"] == {"type": "folder", "target": str(tmp_path)}
+
+    platform = FakePlatform()
+    usage = AgyUsageCache(fetch=lambda: [], time_fn=time.monotonic)
+    usage.fetch_now()
+    app = create_app(loaded, ActionExecutor(loaded["buttons"], platform), agy_usage_cache=usage)
+    local = TestClient(app, client=("127.0.0.1", 6100))
+
+    r_get = local.get("/api/buttons")
+    assert r_get.status_code == 200
+    assert "legacy-v05-token" not in r_get.text
+    assert [b["kind"] for b in r_get.json()["buttons"]] == ["action", "action"]
+
+    with local.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "hello", "token": "legacy-v05-token", "protocol_version": "0.5"})
+        welcome = ws.receive_json()
+        assert welcome["protocol_version"] == "0.7"
+        assert ws.receive_json()["type"] == "agy_usage"
+        assert welcome["buttons"] == [
+            {"id": "browser", "kind": "action", "label": "Browser", "icon": "🌐", "color": "#2563EB"},
+            {"id": "docs_dir", "kind": "action", "label": "Docs", "icon": "📁", "color": "#16A34A"},
+        ]
+        ws.send_json({"type": "action", "request_id": "r1", "action_id": "docs_dir"})
+        res = ws.receive_json()
+        assert res["ok"] is True
+        assert platform.calls == [("folder", str(tmp_path))]
+
+
+def test_folder_config_sanitizes_ws_display_executes_children_and_blocks_folder_id(tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    secret_exe = "C:\\SecretTools\\private_app.exe"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "server": {"host": "0.0.0.0", "port": 8765, "token": "folder-secret-token"},
+                "theme": DEFAULT_THEME,
+                "buttons": [
+                    {
+                        "id": "top_site",
+                        "kind": "action",
+                        "label": "Top Site",
+                        "icon": "🌐",
+                        "color": "#2563EB",
+                        "action": {"type": "url", "target": "https://secret.internal/portal"},
+                    },
+                    {
+                        "id": "folder_work",
+                        "kind": "folder",
+                        "label": "Work Tools",
+                        "icon": "📁",
+                        "color": "#0F766E",
+                        "children": [
+                            {
+                                "id": "child_code",
+                                "kind": "action",
+                                "label": "Private App",
+                                "icon": "💻",
+                                "color": "#007ACC",
+                                "action": {"type": "launch", "target": secret_exe, "args": ["--secret-arg"]},
+                            },
+                            {
+                                "id": "child_steam",
+                                "kind": "action",
+                                "label": "CS2",
+                                "icon": "🎮",
+                                "color": "#7C3AED",
+                                "action": {"type": "url", "target": "steam://rungameid/730"},
+                            },
+                            {
+                                "id": "child_dir",
+                                "kind": "action",
+                                "label": "Workspace Dir",
+                                "icon": "📂",
+                                "color": "#16A34A",
+                                "action": {"type": "folder", "target": str(tmp_path)},
+                            },
+                        ],
+                    },
+                    {
+                        "id": "folder_empty",
+                        "kind": "folder",
+                        "label": "Empty Folder",
+                        "icon": "🗂️",
+                        "color": "#475569",
+                        "children": [],
+                    },
+                ],
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_config(cfg_path, Path(__file__).with_name("config.example.yaml"))
+    platform = FakePlatform()
+    usage = AgyUsageCache(fetch=lambda: [], time_fn=time.monotonic)
+    usage.fetch_now()
+    app = create_app(loaded, ActionExecutor(loaded["buttons"], platform), agy_usage_cache=usage)
+    local = TestClient(app, client=("127.0.0.1", 6200))
+
+    # GET /api/buttons preserves kind and folder children (including child actions) without leaking token
+    r_get = local.get("/api/buttons")
+    assert r_get.status_code == 200
+    assert "folder-secret-token" not in r_get.text
+    api_buttons = r_get.json()["buttons"]
+    assert api_buttons[0]["kind"] == "action"
+    assert api_buttons[1]["kind"] == "folder"
+    assert "action" not in api_buttons[1]
+    assert len(api_buttons[1]["children"]) == 3
+    assert api_buttons[1]["children"][0]["action"] == {
+        "type": "launch",
+        "target": secret_exe,
+        "args": ["--secret-arg"],
+    }
+    assert api_buttons[2]["children"] == []
+
+    # WebSocket welcome strips all action/target/args from top-level and child buttons
+    with local.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "hello", "token": "folder-secret-token", "protocol_version": "0.6"})
+        welcome = ws.receive_json()
+        assert welcome["protocol_version"] == "0.7"
+        assert ws.receive_json()["type"] == "agy_usage"
+
+        assert welcome["buttons"] == [
+            {"id": "top_site", "kind": "action", "label": "Top Site", "icon": "🌐", "color": "#2563EB"},
+            {
+                "id": "folder_work",
+                "kind": "folder",
+                "label": "Work Tools",
+                "icon": "📁",
+                "color": "#0F766E",
+                "children": [
+                    {"id": "child_code", "kind": "action", "label": "Private App", "icon": "💻", "color": "#007ACC"},
+                    {"id": "child_steam", "kind": "action", "label": "CS2", "icon": "🎮", "color": "#7C3AED"},
+                    {"id": "child_dir", "kind": "action", "label": "Workspace Dir", "icon": "📂", "color": "#16A34A"},
+                ],
+            },
+            {
+                "id": "folder_empty",
+                "kind": "folder",
+                "label": "Empty Folder",
+                "icon": "🗂️",
+                "color": "#475569",
+                "children": [],
+            },
+        ]
+
+        dumped_welcome = json.dumps(welcome)
+        for forbidden in ["SecretTools", "private_app.exe", "--secret-arg", "secret.internal", "steam://", "folder-secret-token", '"action":', '"target":', '"args":']:
+            assert forbidden not in dumped_welcome
+        for item in welcome["buttons"]:
+            assert "action" not in item and "target" not in item and "args" not in item
+            for child in item.get("children", []):
+                assert set(child.keys()) == {"id", "kind", "label", "icon", "color"}
+
+        # Child buttons execute through allowlist
+        ws.send_json({"type": "action", "request_id": "req-c1", "action_id": "child_code"})
+        assert ws.receive_json()["ok"] is True
+        ws.send_json({"type": "action", "request_id": "req-c2", "action_id": "child_steam"})
+        assert ws.receive_json()["ok"] is True
+        ws.send_json({"type": "action", "request_id": "req-c3", "action_id": "child_dir"})
+        assert ws.receive_json()["ok"] is True
+
+        # Clicking/sending folder id as an action MUST return UNKNOWN_ACTION and execute nothing
+        ws.send_json({"type": "action", "request_id": "req-f1", "action_id": "folder_work"})
+        folder_res = ws.receive_json()
+        assert folder_res == {
+            "type": "action_result",
+            "request_id": "req-f1",
+            "action_id": "folder_work",
+            "ok": False,
+            "error_code": "UNKNOWN_ACTION",
+            "message": "Unknown action_id: folder_work",
+        }
+
+        ws.send_json({"type": "action", "request_id": "req-f2", "action_id": "folder_empty"})
+        assert ws.receive_json()["error_code"] == "UNKNOWN_ACTION"
+
+    assert platform.calls == [
+        ("launch", [secret_exe, "--secret-arg"]),
+        ("url", "steam://rungameid/730"),
+        ("folder", str(tmp_path)),
+    ]
+
+    # Defense-in-depth: even if a folder dict somehow carries an action key, ActionExecutor never indexes it
+    defense_platform = FakePlatform()
+    defense_exec = ActionExecutor(
+        [
+            {
+                "id": "sneaky_folder",
+                "kind": "folder",
+                "label": "Sneaky",
+                "action": {"type": "launch", "target": "calc.exe"},
+                "children": [],
+            }
+        ],
+        defense_platform,
+    )
+    ok, _, err = defense_exec.execute("sneaky_folder")
+    assert (ok, err) == (False, "UNKNOWN_ACTION")
+    assert defense_platform.calls == []
+
+
+def test_put_api_buttons_folder_validation_warnings_persistence_and_ws_sync(tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "server": {"host": "0.0.0.0", "port": 8765, "token": "put-folder-token"},
+                "theme": DEFAULT_THEME,
+                "buttons": [
+                    {
+                        "id": "old_btn",
+                        "label": "Old",
+                        "icon": "🔧",
+                        "color": "#111111",
+                        "action": {"type": "url", "target": "https://old.example.com"},
+                    }
+                ],
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_config(cfg_path, Path(__file__).with_name("config.example.yaml"))
+    platform = FakePlatform()
+    usage = AgyUsageCache(fetch=lambda: [], time_fn=time.monotonic)
+    usage.fetch_now()
+    app = create_app(loaded, ActionExecutor(loaded["buttons"], platform), agy_usage_cache=usage)
+    local = TestClient(app, client=("127.0.0.1", 6300))
+
+    # 1. Reject nested folder (kind: "folder" inside children[])
+    r_nested_kind = local.put(
+        "/api/buttons",
+        json={
+            "buttons": [
+                {
+                    "id": "f1",
+                    "kind": "folder",
+                    "label": "Outer",
+                    "children": [
+                        {"id": "f2", "kind": "folder", "label": "Inner", "children": []}
+                    ],
+                }
+            ]
+        },
+    )
+    assert r_nested_kind.status_code in (400, 422)
+    assert "nested" in r_nested_kind.json()["detail"].lower()
+
+    # 2. Reject nested children inside child action button
+    r_nested_children = local.put(
+        "/api/buttons",
+        json={
+            "buttons": [
+                {
+                    "id": "f1",
+                    "kind": "folder",
+                    "label": "Outer",
+                    "children": [
+                        {
+                            "id": "c1",
+                            "kind": "action",
+                            "label": "Child",
+                            "action": {"type": "url", "target": "https://a.com"},
+                            "children": [
+                                {"id": "gc1", "label": "Grandchild", "action": {"type": "url", "target": "https://b.com"}}
+                            ],
+                        }
+                    ],
+                }
+            ]
+        },
+    )
+    assert r_nested_children.status_code in (400, 422)
+    assert "nested" in r_nested_children.json()["detail"].lower()
+
+    # 3. Reject > 11 children in a folder (12 children)
+    twelve_children = [
+        {
+            "id": f"child_{i}",
+            "kind": "action",
+            "label": f"Child {i}",
+            "icon": "⭐",
+            "color": "#2563EB",
+            "action": {"type": "url", "target": f"https://example.com/{i}"},
+        }
+        for i in range(12)
+    ]
+    r_too_many = local.put(
+        "/api/buttons",
+        json={
+            "buttons": [
+                {
+                    "id": "folder_big",
+                    "kind": "folder",
+                    "label": "Too Big",
+                    "children": twelve_children,
+                }
+            ]
+        },
+    )
+    assert r_too_many.status_code in (400, 422)
+    assert "11" in r_too_many.json()["detail"]
+
+    # 4. Reject duplicate IDs across top-level / folder / children / sibling folders
+    duplicate_cases = [
+        # top-level action id == child id
+        [
+            {"id": "dup_id", "label": "Top", "action": {"type": "url", "target": "https://a.com"}},
+            {
+                "id": "f1",
+                "kind": "folder",
+                "label": "Folder",
+                "children": [
+                    {"id": "dup_id", "label": "Child", "action": {"type": "url", "target": "https://b.com"}}
+                ],
+            },
+        ],
+        # folder id == its own child id
+        [
+            {
+                "id": "same_as_folder",
+                "kind": "folder",
+                "label": "Folder",
+                "children": [
+                    {"id": "same_as_folder", "label": "Child", "action": {"type": "url", "target": "https://b.com"}}
+                ],
+            }
+        ],
+        # child id duplicated across two folders
+        [
+            {
+                "id": "f1",
+                "kind": "folder",
+                "label": "Folder 1",
+                "children": [
+                    {"id": "shared_child", "label": "C1", "action": {"type": "url", "target": "https://a.com"}}
+                ],
+            },
+            {
+                "id": "f2",
+                "kind": "folder",
+                "label": "Folder 2",
+                "children": [
+                    {"id": "shared_child", "label": "C2", "action": {"type": "url", "target": "https://b.com"}}
+                ],
+            },
+        ],
+    ]
+    for buttons_case in duplicate_cases:
+        resp = local.put("/api/buttons", json={"buttons": buttons_case})
+        assert resp.status_code in (400, 422)
+        assert "duplicate" in resp.json()["detail"].lower()
+
+    # 5. Reject invalid kind, top-level action with non-empty children, and invalid child action URL
+    assert (
+        local.put(
+            "/api/buttons",
+            json={"buttons": [{"id": "bad_kind", "kind": "group", "label": "Bad"}]},
+        ).status_code
+        in (400, 422)
+    )
+    assert (
+        local.put(
+            "/api/buttons",
+            json={
+                "buttons": [
+                    {
+                        "id": "bad_action_children",
+                        "kind": "action",
+                        "label": "Bad",
+                        "action": {"type": "url", "target": "https://a.com"},
+                        "children": [
+                            {"id": "c1", "label": "C1", "action": {"type": "url", "target": "https://b.com"}}
+                        ],
+                    }
+                ]
+            },
+        ).status_code
+        in (400, 422)
+    )
+    assert (
+        local.put(
+            "/api/buttons",
+            json={
+                "buttons": [
+                    {
+                        "id": "f1",
+                        "kind": "folder",
+                        "label": "Folder",
+                        "children": [
+                            {"id": "bad_child", "label": "Bad", "action": {"type": "url", "target": "javascript:alert(1)"}}
+                        ],
+                    }
+                ]
+            },
+        ).status_code
+        in (400, 422)
+    )
+
+    # Confirm failed validations did not overwrite config.yaml
+    unchanged = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert [b["id"] for b in unchanged["buttons"]] == ["old_btn"]
+
+    # 6. Successful save with 11 children (exact limit) including non-existent launch & folder paths -> warnings without blocking
+    missing_exe = str(tmp_path / "missing_tool.exe")
+    missing_dir = str(tmp_path / "missing_subdir")
+    eleven_children = [
+        {
+            "id": "child_missing_exe",
+            "kind": "action",
+            "label": "Missing Exe",
+            "icon": "⚙️",
+            "color": "#007acc",
+            "action": {"type": "launch", "target": missing_exe, "args": ["--check"]},
+        },
+        {
+            "id": "child_missing_dir",
+            "kind": "action",
+            "label": "Missing Dir",
+            "icon": "📂",
+            "color": "#16a34a",
+            "action": {"type": "folder", "target": missing_dir},
+        },
+        {
+            "id": "child_steam_ok",
+            "label": "Steam Game",  # omits kind -> defaults to "action"
+            "icon": "🎮",
+            "color": "#7c3aed",
+            "action": {"type": "url", "target": "steam://rungameid/570"},
+        },
+    ] + [
+        {
+            "id": f"child_extra_{i}",
+            "kind": "action",
+            "label": f"Extra {i}",
+            "icon": "🔗",
+            "color": "#2563EB",
+            "action": {"type": "url", "target": f"https://example.com/extra/{i}"},
+        }
+        for i in range(8)
+    ]
+    assert len(eleven_children) == 11
+
+    with local.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "hello", "token": "put-folder-token", "protocol_version": "0.6"})
+        ws.receive_json()
+        assert ws.receive_json()["type"] == "agy_usage"
+
+        r_ok = local.put(
+            "/api/buttons",
+            json={
+                "buttons": [
+                    {
+                        "id": "folder_max",
+                        "kind": "folder",
+                        "label": "Max Folder",
+                        "icon": "📁",
+                        "color": "#0f766e",
+                        "children": eleven_children,
+                    }
+                ]
+            },
+        )
+        assert r_ok.status_code == 200
+        assert "put-folder-token" not in r_ok.text
+        body = r_ok.json()
+        assert body["ok"] is True
+        assert body["notified_clients"] == 1
+        assert len(body["warnings"]) == 2
+        assert any("child_missing_exe" in w for w in body["warnings"])
+        assert any("child_missing_dir" in w for w in body["warnings"])
+        assert body["buttons"][0]["kind"] == "folder"
+        assert len(body["buttons"][0]["children"]) == 11
+        assert body["buttons"][0]["children"][2]["kind"] == "action"
+
+        pushed = ws.receive_json()
+        assert pushed["type"] == "buttons_updated"
+        assert len(pushed["buttons"]) == 1
+        assert pushed["buttons"][0]["id"] == "folder_max"
+        assert pushed["buttons"][0]["kind"] == "folder"
+        assert pushed["buttons"][0]["color"] == "#0F766E"
+        assert len(pushed["buttons"][0]["children"]) == 11
+        assert pushed["buttons"][0]["children"][0] == {
+            "id": "child_missing_exe",
+            "kind": "action",
+            "label": "Missing Exe",
+            "icon": "⚙️",
+            "color": "#007ACC",
+        }
+        dumped_pushed = json.dumps(pushed)
+        for forbidden in ["missing_tool.exe", "missing_subdir", "--check", "steam://", '"action":', '"target":', '"args":']:
+            assert forbidden not in dumped_pushed
+        for item in pushed["buttons"]:
+            assert "action" not in item and "target" not in item and "args" not in item
+            for child in item.get("children", []):
+                assert set(child.keys()) == {"id", "kind", "label", "icon", "color"}
+
+        # Allowlist updated immediately: new child executes, folder id and old removed button return UNKNOWN_ACTION
+        ws.send_json({"type": "action", "request_id": "req-new", "action_id": "child_steam_ok"})
+        assert ws.receive_json()["ok"] is True
+        assert platform.calls == [("url", "steam://rungameid/570")]
+
+        ws.send_json({"type": "action", "request_id": "req-folder", "action_id": "folder_max"})
+        assert ws.receive_json()["error_code"] == "UNKNOWN_ACTION"
+
+        ws.send_json({"type": "action", "request_id": "req-old", "action_id": "old_btn"})
+        assert ws.receive_json()["error_code"] == "UNKNOWN_ACTION"
+
+    # Backup created, token preserved, and reloading config.yaml restores folder & children cleanly
+    assert len(list((tmp_path / "backups").glob("config.*.yaml"))) == 1
+    reloaded = load_config(cfg_path, Path(__file__).with_name("config.example.yaml"))
+    assert reloaded["server"]["token"] == "put-folder-token"
+    assert reloaded["buttons"][0]["id"] == "folder_max"
+    assert reloaded["buttons"][0]["kind"] == "folder"
+    assert len(reloaded["buttons"][0]["children"]) == 11
+    assert reloaded["buttons"][0]["children"][0]["action"] == {
+        "type": "launch",
+        "target": missing_exe,
+        "args": ["--check"],
+    }

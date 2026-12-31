@@ -9,6 +9,7 @@ import 'package:desk_console/models/connection_config.dart';
 import 'package:desk_console/models/protocol_messages.dart';
 import 'package:desk_console/services/action_throttle.dart';
 import 'package:desk_console/services/device_control_service.dart';
+import 'package:desk_console/services/icon_cache_service.dart';
 import 'package:desk_console/services/reconnect_policy.dart';
 import 'package:desk_console/services/settings_storage.dart';
 
@@ -70,6 +71,7 @@ class DeskConsoleController extends ChangeNotifier {
   DeskConsoleController({
     required SettingsStorage settingsStorage,
     DeviceControlService? deviceControlService,
+    IconCacheService? iconCacheService,
     WebSocketChannelFactory? channelFactory,
     ReconnectPolicy reconnectPolicy = const ReconnectPolicy(),
     ActionThrottle? actionThrottle,
@@ -80,8 +82,11 @@ class DeskConsoleController extends ChangeNotifier {
     this.handshakeTimeout = const Duration(seconds: 10),
     this.actionTimeout = const Duration(seconds: 8),
     this.buttonFeedbackDuration = const Duration(seconds: 1),
+    this.agyRefreshTimeout = const Duration(seconds: 12),
+    this.agyCooldownTickInterval = const Duration(seconds: 1),
   })  : _settingsStorage = settingsStorage,
         _deviceControlService = deviceControlService,
+        _iconCacheService = iconCacheService ?? IconCacheService(),
         _channelFactory = channelFactory ?? WebSocketChannel.connect,
         _reconnectPolicy = reconnectPolicy,
         _actionThrottle = actionThrottle ?? ActionThrottle(now: now),
@@ -90,9 +95,11 @@ class DeskConsoleController extends ChangeNotifier {
 
   static const Uuid _defaultUuid = Uuid();
   static const int maxMetricsHistoryLength = 60;
+  static const int defaultAgyRefreshCooldownSeconds = 30;
 
   final SettingsStorage _settingsStorage;
   final DeviceControlService? _deviceControlService;
+  final IconCacheService _iconCacheService;
   final WebSocketChannelFactory _channelFactory;
   final ReconnectPolicy _reconnectPolicy;
   final ActionThrottle _actionThrottle;
@@ -104,6 +111,8 @@ class DeskConsoleController extends ChangeNotifier {
   final Duration handshakeTimeout;
   final Duration actionTimeout;
   final Duration buttonFeedbackDuration;
+  final Duration agyRefreshTimeout;
+  final Duration agyCooldownTickInterval;
 
   final StreamController<ActionFeedbackEvent> _feedbackController =
       StreamController<ActionFeedbackEvent>.broadcast();
@@ -123,6 +132,13 @@ class DeskConsoleController extends ChangeNotifier {
   final List<double> _netUpHistory = <double>[];
   List<AiSessionInfo> _aiSessions = const <AiSessionInfo>[];
   String? _aiSessionsNote;
+  AgyUsageMessage? _agyUsage;
+  bool _agyUsageRefreshing = false;
+  String? _pendingAgyRefreshRequestId;
+  Timer? _agyRefreshTimeoutTimer;
+  int _agyCooldownRemainingSeconds = 0;
+  Timer? _agyCooldownTimer;
+  String? _agyRefreshErrorMessage;
   bool _nightDimEnabled = false;
   String? _serverVersion;
   String? _authErrorMessage;
@@ -146,6 +162,9 @@ class DeskConsoleController extends ChangeNotifier {
   /// Stream of action execution feedback events for UI SnackBars/Toasts.
   Stream<ActionFeedbackEvent> get feedbackEvents => _feedbackController.stream;
 
+  /// Dual-layer cache service for Protocol v0.7 custom button icon images.
+  IconCacheService get iconCacheService => _iconCacheService;
+
   ConnectionConfig? get config => _config;
   bool get hasConfig => _config != null && _config!.isValid;
   bool get isInitialized => _initialized;
@@ -160,6 +179,11 @@ class DeskConsoleController extends ChangeNotifier {
   List<AiSessionInfo> get aiSessions =>
       List<AiSessionInfo>.unmodifiable(_aiSessions);
   String? get aiSessionsNote => _aiSessionsNote;
+  AgyUsageMessage? get agyUsage => _agyUsage;
+  bool get isAgyUsageRefreshing => _agyUsageRefreshing;
+  int get agyCooldownRemainingSeconds => _agyCooldownRemainingSeconds;
+  bool get isAgyRefreshOnCooldown => _agyCooldownRemainingSeconds > 0;
+  String? get agyRefreshErrorMessage => _agyRefreshErrorMessage;
   bool get nightDimEnabled => _nightDimEnabled;
   String? get serverVersion => _serverVersion;
   String? get authErrorMessage => _authErrorMessage;
@@ -257,6 +281,10 @@ class DeskConsoleController extends ChangeNotifier {
       _netUpHistory.clear();
       _aiSessions = const <AiSessionInfo>[];
       _aiSessionsNote = null;
+      _agyUsage = null;
+      _agyRefreshErrorMessage = null;
+      _cancelPendingAgyRefresh();
+      _syncAgyCooldown(0);
       _clearAllButtonStates();
     }
     connect();
@@ -298,6 +326,7 @@ class DeskConsoleController extends ChangeNotifier {
     _cancelReconnectTimer();
     _cancelSessionTimers();
     _failPendingActions(emitFeedback: false);
+    _cancelPendingAgyRefresh();
     await _closeActiveSocket();
     _connectionState = ConsoleConnectionState.disconnected;
     _nextReconnectDelay = null;
@@ -320,6 +349,12 @@ class DeskConsoleController extends ChangeNotifier {
           message: '尚未連線至電腦端，無法執行動作',
         ),
       );
+      return false;
+    }
+
+    if (_buttons.any(
+      (ConsoleButton b) => b.id == actionId && b.isFolder,
+    )) {
       return false;
     }
 
@@ -365,6 +400,47 @@ class DeskConsoleController extends ChangeNotifier {
     return true;
   }
 
+  /// Sends a Protocol v0.5 `refresh_agy_usage` request to bypass the server
+  /// 3-minute cache if connected, not already refreshing, and not on cooldown.
+  ///
+  /// Returns `true` if the request was sent over WebSocket, `false` otherwise.
+  bool refreshAgyUsage() {
+    if (_disposed) {
+      return false;
+    }
+    if (_connectionState != ConsoleConnectionState.connected ||
+        _channel == null) {
+      _agyRefreshErrorMessage = '尚未連線至電腦端，無法重新整理額度';
+      _notifySafely();
+      return false;
+    }
+    if (_agyUsageRefreshing || _agyCooldownRemainingSeconds > 0) {
+      return false;
+    }
+
+    final requestId = _requestIdGenerator();
+    _agyUsageRefreshing = true;
+    _pendingAgyRefreshRequestId = requestId;
+    _agyRefreshErrorMessage = null;
+    _agyRefreshTimeoutTimer?.cancel();
+    _agyRefreshTimeoutTimer = Timer(agyRefreshTimeout, () {
+      _handleAgyRefreshTimeout(requestId);
+    });
+    _notifySafely();
+
+    final sent = _sendProtocolMessage(
+      RefreshAgyUsageMessage(requestId: requestId),
+    );
+    if (!sent) {
+      _cancelPendingAgyRefresh();
+      _agyRefreshErrorMessage = '傳送重整請求失敗，連線已中斷';
+      _notifySafely();
+      return false;
+    }
+
+    return true;
+  }
+
   Future<void> _openConnection({required bool isReconnect}) async {
     if (_disposed || _manualDisconnect) {
       return;
@@ -380,6 +456,7 @@ class DeskConsoleController extends ChangeNotifier {
     _cancelReconnectTimer();
     _cancelSessionTimers();
     _failPendingActions(emitFeedback: false);
+    _cancelPendingAgyRefresh();
     await _closeActiveSocket();
 
     if (_disposed || generation != _connectionGeneration || _manualDisconnect) {
@@ -498,6 +575,10 @@ class DeskConsoleController extends ChangeNotifier {
         _handleMetrics(parsed);
       case AiSessionsMessage():
         _handleAiSessions(parsed);
+      case AgyUsageMessage():
+        _handleAgyUsage(parsed);
+      case AgyUsageRefreshResultMessage():
+        _handleAgyUsageRefreshResult(parsed);
       case ActionResultMessage():
         _handleActionResult(parsed);
       case PingMessage():
@@ -509,6 +590,7 @@ class DeskConsoleController extends ChangeNotifier {
         break;
       case HelloMessage():
       case ActionMessage():
+      case RefreshAgyUsageMessage():
         break;
     }
   }
@@ -583,8 +665,124 @@ class DeskConsoleController extends ChangeNotifier {
     _notifySafely();
   }
 
+  /// Applies a Protocol v0.5 `agy_usage` push in place, defensively preserving
+  /// cached groups/fetchedAt when `stale: true` arrives without groups, and
+  /// synchronizing any active server cooldown.
+  void _handleAgyUsage(AgyUsageMessage message) {
+    final previous = _agyUsage;
+    if (!message.ok &&
+        message.stale &&
+        message.groups.isEmpty &&
+        previous != null &&
+        previous.groups.isNotEmpty) {
+      _agyUsage = message.copyWith(
+        groups: previous.groups,
+        fetchedAt: message.fetchedAt ?? previous.fetchedAt,
+      );
+    } else {
+      _agyUsage = message;
+    }
+
+    if (message.ok) {
+      _agyRefreshErrorMessage = null;
+    }
+    if (message.cooldownRemainingSeconds > 0) {
+      _syncAgyCooldown(message.cooldownRemainingSeconds);
+    }
+    _notifySafely();
+  }
+
+  /// Handles `agy_usage_refresh_result` acknowledgement from the server,
+  /// clearing the in-flight indicator, syncing cooldown, and surfacing any
+  /// refresh/cooldown error message.
+  void _handleAgyUsageRefreshResult(AgyUsageRefreshResultMessage result) {
+    final matchesPending = _pendingAgyRefreshRequestId == null ||
+        result.requestId.isEmpty ||
+        result.requestId == _pendingAgyRefreshRequestId;
+    if (matchesPending) {
+      _cancelPendingAgyRefresh();
+    }
+
+    if (result.cooldownRemainingSeconds > 0) {
+      _syncAgyCooldown(result.cooldownRemainingSeconds);
+    } else if (result.ok) {
+      _syncAgyCooldown(defaultAgyRefreshCooldownSeconds);
+    } else {
+      _syncAgyCooldown(0);
+    }
+
+    if (result.ok) {
+      _agyRefreshErrorMessage = null;
+    } else {
+      final trimmed = result.message.trim();
+      if (trimmed.isNotEmpty) {
+        _agyRefreshErrorMessage = trimmed;
+      } else if (result.errorCode == ProtocolErrorCode.cooldown) {
+        _agyRefreshErrorMessage = '重新整理冷卻中，請稍後再試';
+      } else {
+        _agyRefreshErrorMessage = '重新整理 Antigravity 額度失敗';
+      }
+    }
+
+    _notifySafely();
+  }
+
+  void _handleAgyRefreshTimeout(String requestId) {
+    if (_disposed || _pendingAgyRefreshRequestId != requestId) {
+      return;
+    }
+    _cancelPendingAgyRefresh();
+    _agyRefreshErrorMessage = '重新整理額度逾時，電腦端未回應';
+    _notifySafely();
+  }
+
+  void _syncAgyCooldown(int seconds) {
+    final clamped = seconds < 0 ? 0 : seconds;
+    _agyCooldownTimer?.cancel();
+    _agyCooldownTimer = null;
+
+    _agyCooldownRemainingSeconds = clamped;
+    if (clamped == 0) {
+      return;
+    }
+
+    _agyCooldownTimer = Timer.periodic(agyCooldownTickInterval, (_) {
+      if (_disposed) {
+        _agyCooldownTimer?.cancel();
+        _agyCooldownTimer = null;
+        return;
+      }
+      if (_agyCooldownRemainingSeconds <= 1) {
+        _agyCooldownRemainingSeconds = 0;
+        _agyCooldownTimer?.cancel();
+        _agyCooldownTimer = null;
+      } else {
+        _agyCooldownRemainingSeconds -= 1;
+      }
+      _notifySafely();
+    });
+  }
+
+  void _cancelPendingAgyRefresh() {
+    _agyRefreshTimeoutTimer?.cancel();
+    _agyRefreshTimeoutTimer = null;
+    _pendingAgyRefreshRequestId = null;
+    _agyUsageRefreshing = false;
+  }
+
   void _pruneStaleButtonState(List<ConsoleButton> activeButtons) {
-    final validIds = activeButtons.map((ConsoleButton b) => b.id).toSet();
+    final validIds = <String>{};
+    for (final button in activeButtons) {
+      if (button.isFolder) {
+        for (final child in button.children) {
+          if (!child.isFolder) {
+            validIds.add(child.id);
+          }
+        }
+      } else {
+        validIds.add(button.id);
+      }
+    }
 
     final staleStateIds = _buttonStates.keys
         .where((String id) => !validIds.contains(id))
@@ -720,6 +918,7 @@ class DeskConsoleController extends ChangeNotifier {
     _connectionGeneration += 1;
     _cancelSessionTimers();
     _failPendingActions(emitFeedback: false);
+    _cancelPendingAgyRefresh();
     _closeActiveSocket();
 
     if (_manualDisconnect) {
@@ -755,6 +954,7 @@ class DeskConsoleController extends ChangeNotifier {
     _cancelReconnectTimer();
     _cancelSessionTimers();
     _failPendingActions(emitFeedback: false);
+    _cancelPendingAgyRefresh();
     _closeActiveSocket();
 
     _authErrorMessage = message;
@@ -888,6 +1088,9 @@ class DeskConsoleController extends ChangeNotifier {
     _cancelReconnectTimer();
     _cancelSessionTimers();
     _failPendingActions(emitFeedback: false);
+    _cancelPendingAgyRefresh();
+    _agyCooldownTimer?.cancel();
+    _agyCooldownTimer = null;
     _clearAllButtonStates();
     _closeActiveSocket();
     _feedbackController.close();

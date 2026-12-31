@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'package:desk_console/services/device_control_service.dart';
+import 'package:desk_console/services/icon_cache_service.dart';
 import 'package:desk_console/services/settings_storage.dart';
 import 'package:desk_console/services/ws_client.dart';
 import 'package:desk_console/ui/screens/console_screen.dart';
@@ -18,6 +19,7 @@ class DeskConsoleApp extends StatefulWidget {
     super.key,
     this.controller,
     this.deviceControlService,
+    this.iconCacheService,
     this.settingsStorage,
     this.clockNow,
     this.autoInitialize = true,
@@ -25,6 +27,7 @@ class DeskConsoleApp extends StatefulWidget {
 
   final DeskConsoleController? controller;
   final DeviceControlService? deviceControlService;
+  final IconCacheService? iconCacheService;
   final SettingsStorage? settingsStorage;
   final DateTime Function()? clockNow;
   final bool autoInitialize;
@@ -54,6 +57,7 @@ class _DeskConsoleAppState extends State<DeskConsoleApp>
       _controller = DeskConsoleController(
         settingsStorage: widget.settingsStorage ?? DeviceSettingsStorage(),
         deviceControlService: _deviceControl,
+        iconCacheService: widget.iconCacheService,
       );
       _ownsController = true;
     }
@@ -135,6 +139,7 @@ class _DeskConsoleAppState extends State<DeskConsoleApp>
           home: ConsoleScreen(
             controller: _controller,
             deviceControlService: _deviceControl,
+            iconCacheService: widget.iconCacheService,
             clockNow: widget.clockNow,
           ),
         );

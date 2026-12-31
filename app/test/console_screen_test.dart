@@ -612,7 +612,7 @@ void main() {
     });
 
     testWidgets(
-        'MetricsPage hides AI Sessions when empty and renders read-only strip alongside GPU card at compact 800x450 without overflow',
+        'MetricsPage preserves Codex ai_sessions, filters replaced Claude/Antigravity process chips, and renders AgyUsageCard alongside GPU at compact 800x450 without overflow',
         (WidgetTester tester) async {
       // Test tight compact landscape viewport to guarantee zero RenderFlex overflow.
       tester.view.physicalSize = const Size(800, 450);
@@ -629,7 +629,7 @@ void main() {
           return channel;
         },
       );
-      final fixedNow = DateTime.utc(2026, 12, 30, 6, 18, 0);
+      final fixedNow = DateTime.utc(2026, 12, 31, 10, 42, 35);
 
       try {
         await tester.pumpWidget(
@@ -656,8 +656,8 @@ void main() {
         channel.serverSend(<String, Object?>{
           'type': 'welcome',
           'ok': true,
-          'server_version': '0.4.0',
-          'protocol_version': '0.4',
+          'server_version': '0.5.0',
+          'protocol_version': '0.5',
           'buttons': sampleButtons,
         });
         channel.serverSend(<String, Object?>{
@@ -680,12 +680,14 @@ void main() {
         });
         await tester.pump();
 
-        // Empty aiSessions -> AI Sessions card completely hidden.
+        // Empty aiSessions & null agyUsage -> both cards hidden.
         expect(find.byKey(const Key('metrics_gpu_card')), findsOneWidget);
         expect(find.byKey(const Key('ai_sessions_card')), findsNothing);
+        expect(find.byKey(const Key('agy_usage_card')), findsNothing);
         expect(find.byType(AiSessionsCard), findsNothing);
 
-        // Deliver ai_sessions with mix of with-quota and without-quota sessions.
+        // Deliver ai_sessions containing Codex plus legacy Claude/Antigravity entries,
+        // along with Protocol v0.5 agy_usage.
         channel.serverSend(<String, Object?>{
           'type': 'ai_sessions',
           'timestamp': 1735539481000,
@@ -694,15 +696,15 @@ void main() {
               'agent': 'antigravity',
               'workspace': 'phone-desktop-control',
               'state': 'working',
-              'last_activity_at': '2026-12-30T06:17:45Z',
+              'last_activity_at': '2026-12-31T10:42:00Z',
               'source': 'orca',
             },
             <String, Object?>{
               'agent': 'codex',
               'workspace': 'desk-console',
               'state': 'waiting',
-              'last_activity_at': '2026-12-30T06:15:00Z',
-              'source': 'orca',
+              'last_activity_at': '2026-12-31T10:39:35Z',
+              'source': 'codex_local',
               'quota': <String, Object?>{
                 'used_percent': 14.0,
                 'window_minutes': 43200,
@@ -713,31 +715,73 @@ void main() {
               'agent': 'claude',
               'workspace': 'notes',
               'state': 'idle',
-              'last_activity_at': '2026-12-30T04:10:00Z',
+              'last_activity_at': '2026-12-31T08:10:00Z',
               'source': 'claude_local',
             },
           ],
-          'note':
-              'Read-only local state; quota shown where locally cached (may lag until next turn).',
+          'note': 'Read-only local Codex state',
+        });
+        channel.serverSend(<String, Object?>{
+          'type': 'agy_usage',
+          'ok': true,
+          'fetched_at': '2026-12-31T10:42:35Z',
+          'stale': false,
+          'error': null,
+          'cooldown_remaining_seconds': 0,
+          'groups': <Map<String, Object?>>[
+            <String, Object?>{
+              'name': 'Gemini Models',
+              'buckets': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'gemini-weekly',
+                  'name': 'Weekly Limit Remaining',
+                  'window': 'weekly',
+                  'remaining_fraction': 0.56,
+                  'remaining_percent': 56,
+                  'reset_time': '2027-01-04T17:21:43Z',
+                },
+              ],
+            },
+          ],
         });
         await tester.pump();
 
-        // Both GPU card AND AI Sessions strip visible simultaneously with zero overflow.
+        // GPU card, Antigravity quota card, and Codex AI Sessions strip all render cleanly.
         expect(find.byKey(const Key('metrics_gpu_card')), findsOneWidget);
+        expect(find.byKey(const Key('agy_usage_card')), findsOneWidget);
         expect(find.byKey(const Key('ai_sessions_card')), findsOneWidget);
-        expect(find.text('Antigravity'), findsOneWidget);
-        expect(find.text('執行中'), findsOneWidget);
-        expect(find.text('剛剛'), findsOneWidget);
-        expect(find.text('Codex'), findsOneWidget);
-        expect(find.text('等待中'), findsOneWidget);
-        expect(find.text('3分鐘前'), findsOneWidget);
-        expect(find.text('額度 14%'), findsOneWidget);
-        expect(find.byKey(const Key('ai_session_quota_0')), findsNothing);
-        expect(find.byKey(const Key('ai_session_quota_1')), findsOneWidget);
-        expect(find.byKey(const Key('ai_session_quota_2')), findsNothing);
+        expect(find.text('Antigravity 額度'), findsOneWidget);
+        expect(find.text('Gemini Models'), findsOneWidget);
+        expect(find.text('56%'), findsOneWidget);
+
+        // Codex is preserved in AiSessionsCard; unreadable Claude/Antigravity chips are replaced.
+        final aiCardFinder = find.byKey(const Key('ai_sessions_card'));
+        expect(
+          find.descendant(of: aiCardFinder, matching: find.text('Codex')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: aiCardFinder, matching: find.text('等待中')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: aiCardFinder, matching: find.text('3分鐘前')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: aiCardFinder, matching: find.text('額度 14%')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: aiCardFinder, matching: find.text('Antigravity')),
+          findsNothing,
+        );
+        expect(
+          find.descendant(of: aiCardFinder, matching: find.text('Claude')),
+          findsNothing,
+        );
 
         // Strictly read-only: zero Allow/Deny or button widgets inside AiSessionsCard.
-        final aiCardFinder = find.byKey(const Key('ai_sessions_card'));
         expect(
           find.descendant(of: aiCardFinder, matching: find.textContaining('Allow')),
           findsNothing,

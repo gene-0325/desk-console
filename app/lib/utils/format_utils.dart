@@ -66,6 +66,44 @@ abstract final class FormatUtils {
     return ':${_twoDigits(dt.second)}';
   }
 
+  /// Converts [dt] to local time and formats as `HH:mm:ss`.
+  static String formatLocalTimeHms(DateTime dt) {
+    final local = dt.toLocal();
+    return '${_twoDigits(local.hour)}:${_twoDigits(local.minute)}:${_twoDigits(local.second)}';
+  }
+
+  /// Formats an ISO-8601 UTC quota [resetTime] as a Traditional Chinese
+  /// countdown relative to [now]:
+  /// - `4天 6小時後重置` / `4天後重置`
+  /// - `4小時 7分後重置` / `4小時後重置`
+  /// - `12分後重置`
+  /// - `即將重置` when expired or less than 1 minute remains
+  ///
+  /// Returns empty string when [resetTime] is null.
+  static String formatResetCountdown(
+    DateTime? resetTime, {
+    DateTime? now,
+  }) {
+    if (resetTime == null) {
+      return '';
+    }
+    final reference = (now ?? DateTime.now()).toUtc();
+    final diff = resetTime.toUtc().difference(reference);
+    if (diff.isNegative || diff.inMinutes <= 0) {
+      return '即將重置';
+    }
+    final days = diff.inDays;
+    final hours = diff.inHours % 24;
+    final minutes = diff.inMinutes % 60;
+    if (days > 0) {
+      return hours > 0 ? '$days天 $hours小時後重置' : '$days天後重置';
+    }
+    if (hours > 0) {
+      return minutes > 0 ? '$hours小時 $minutes分後重置' : '$hours小時後重置';
+    }
+    return '$minutes分後重置';
+  }
+
   /// Formats a Traditional Chinese date and weekday, e.g. `2026年12月30日 星期三`.
   static String formatChineseDate(DateTime dt) {
     final weekdayIndex = (dt.weekday - 1).clamp(0, 6);

@@ -13,6 +13,7 @@ class ConnectionConfig {
   static const int minPort = 1;
   static const int maxPort = 65535;
   static const String wsPath = '/ws';
+  static const String iconsPathPrefix = '/icons';
 
   final String host;
   final int port;
@@ -42,6 +43,25 @@ class ConnectionConfig {
       host: normalizedHost,
       port: port,
       path: wsPath,
+    );
+  }
+
+  /// Builds the same-origin `http://<host>:<port>/icons/<filename>` URI safely.
+  /// Throws a [FormatException] if [host] or [port] is invalid.
+  Uri iconUri(String filename) {
+    final hostError = validateHost(host);
+    if (hostError != null) {
+      throw FormatException(hostError);
+    }
+    final portError = validatePort(port);
+    if (portError != null) {
+      throw FormatException(portError);
+    }
+    return Uri(
+      scheme: 'http',
+      host: normalizedHost,
+      port: port,
+      path: '$iconsPathPrefix/$filename',
     );
   }
 

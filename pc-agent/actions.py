@@ -93,7 +93,35 @@ class ActionExecutor:
         self.update_buttons(buttons)
 
     def update_buttons(self, buttons: list[dict[str, Any]]) -> None:
-        self.buttons = {button["id"]: button for button in buttons if isinstance(button, dict) and "id" in button}
+        indexed: dict[str, dict[str, Any]] = {}
+        for button in buttons:
+            if not isinstance(button, dict):
+                continue
+            raw_kind = button.get("kind")
+            kind = raw_kind.strip() if isinstance(raw_kind, str) and raw_kind.strip() else "action"
+            if kind == "folder":
+                raw_children = button.get("children")
+                if not isinstance(raw_children, list):
+                    continue
+                for child in raw_children:
+                    if not isinstance(child, dict):
+                        continue
+                    child_raw_kind = child.get("kind")
+                    child_kind = (
+                        child_raw_kind.strip()
+                        if isinstance(child_raw_kind, str) and child_raw_kind.strip()
+                        else "action"
+                    )
+                    if child_kind != "action":
+                        continue
+                    child_id = child.get("id")
+                    if isinstance(child_id, str) and child_id.strip():
+                        indexed[child_id.strip()] = child
+            elif kind == "action":
+                btn_id = button.get("id")
+                if isinstance(btn_id, str) and btn_id.strip():
+                    indexed[btn_id.strip()] = button
+        self.buttons = indexed
 
     def execute(self, action_id: str) -> tuple[bool, str, str | None]:
         button = self.buttons.get(action_id)

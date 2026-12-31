@@ -492,7 +492,8 @@ class AiSessionCollector:
         now = float(self._time())
 
         try:
-            orca_sessions = self._orca.collect(now_seconds=now)
+            orca_sessions = [item for item in self._orca.collect(now_seconds=now)
+                             if isinstance(item, dict) and str(item.get("agent", "")).lower() == "codex"]
         except Exception:
             orca_sessions = []
 
@@ -519,12 +520,6 @@ class AiSessionCollector:
                         )
         else:
             combined.extend(codex_sessions)
-
-        if "claude" not in orca_agents:
-            try:
-                combined.extend(self._claude.collect(now_seconds=now))
-            except Exception:
-                pass
 
         sanitized_with_ts: list[tuple[dict[str, Any], float]] = []
         for raw in combined:

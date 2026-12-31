@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:desk_console/models/protocol_messages.dart';
 import 'package:desk_console/services/device_control_service.dart';
+import 'package:desk_console/services/icon_cache_service.dart';
 import 'package:desk_console/services/ws_client.dart';
 import 'package:desk_console/ui/screens/clock_status_page.dart';
 import 'package:desk_console/ui/screens/metrics_page.dart';
@@ -23,11 +24,13 @@ class ConsoleScreen extends StatefulWidget {
     super.key,
     required this.controller,
     this.deviceControlService,
+    this.iconCacheService,
     this.clockNow,
   });
 
   final DeskConsoleController controller;
   final DeviceControlService? deviceControlService;
+  final IconCacheService? iconCacheService;
   final DateTime Function()? clockNow;
 
   static const Color connectedColor = Color(0xFF22C55E);
@@ -48,13 +51,18 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
   static const int _gridColumns = 4;
   static const int _gridRows = 3;
   static const int _gridSlotCount = _gridColumns * _gridRows;
+  static const int _folderMaxChildren = ConsoleButton.maxFolderChildren;
   static const double _gridSpacing = 10;
 
   late final DeviceControlService _deviceControlService;
   late final PageController _pageController;
   int _currentPage = 0;
+  String? _activeFolderId;
 
   StreamSubscription<ActionFeedbackEvent>? _feedbackSub;
+
+  IconCacheService get _iconCacheService =>
+      widget.iconCacheService ?? widget.controller.iconCacheService;
 
   @override
   void initState() {
@@ -62,6 +70,7 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
     _deviceControlService =
         widget.deviceControlService ?? DeviceControlService();
     _pageController = PageController();
+    widget.controller.addListener(_syncActiveFolderState);
     _subscribeFeedback();
   }
 
@@ -69,9 +78,52 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
   void didUpdateWidget(covariant ConsoleScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_syncActiveFolderState);
+      widget.controller.addListener(_syncActiveFolderState);
+      _syncActiveFolderState();
       _feedbackSub?.cancel();
       _subscribeFeedback();
     }
+  }
+
+  ConsoleButton? _resolveActiveFolder(List<ConsoleButton> buttons) {
+    final activeId = _activeFolderId;
+    if (activeId == null) {
+      return null;
+    }
+    for (final button in buttons) {
+      if (button.id == activeId && button.isFolder) {
+        return button;
+      }
+    }
+    return null;
+  }
+
+  void _syncActiveFolderState() {
+    if (_activeFolderId == null) {
+      return;
+    }
+    if (_resolveActiveFolder(widget.controller.buttons) == null) {
+      _activeFolderId = null;
+    }
+  }
+
+  void _enterFolder(ConsoleButton folder) {
+    if (!folder.isFolder) {
+      return;
+    }
+    setState(() {
+      _activeFolderId = folder.id;
+    });
+  }
+
+  void _exitFolder() {
+    if (_activeFolderId == null) {
+      return;
+    }
+    setState(() {
+      _activeFolderId = null;
+    });
   }
 
   void _subscribeFeedback() {
@@ -154,6 +206,7 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
 
   @override
   void dispose() {
+    widget.controller.removeListener(_syncActiveFolderState);
     _feedbackSub?.cancel();
     _pageController.dispose();
     super.dispose();
@@ -172,6 +225,7 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
             widget.controller.theme.accent,
             fallback: DarkGlassPalette.defaultAccent,
           );
+          final activeFolder = _resolveActiveFolder(widget.controller.buttons);
 
           return Scaffold(
             backgroundColor: DarkGlassPalette.bgTopLeft,
@@ -183,7 +237,11 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
                   padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
                   child: Column(
                     children: <Widget>[
-                      _buildStatusBar(context, accentColor),
+                      _buildStatusBar(
+                        context,
+                        accentColor,
+                        activeFolder: _currentPage == 0 ? activeFolder : null,
+                      ),
                       const SizedBox(height: 8),
                       Expanded(
                         child: PageView(
@@ -197,7 +255,11 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
                             }
                           },
                           children: <Widget>[
-                            _buildQuickLaunchPage(context, accentColor),
+                            _buildQuickLaunchPage(
+                              context,
+                              accentColor,
+                              activeFolder: activeFolder,
+                            ),
                             MetricsPage(
                               controller: widget.controller,
                               accentColor: accentColor,
@@ -226,7 +288,11 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
     );
   }
 
-  Widget _buildStatusBar(BuildContext context, Color accentColor) {
+  Widget _buildStatusBar(
+    BuildContext context,
+    Color accentColor, {
+    ConsoleButton? activeFolder,
+  }) {
     final controller = widget.controller;
     final state = controller.connectionState;
     final statusColor = _statusDotColor(state);
@@ -281,30 +347,58 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
             margin: const EdgeInsets.symmetric(horizontal: 10),
             color: ColorUtils.withAlphaFactor(Colors.white, 0.16),
           ),
-          Text(
-            pageTitle,
-            key: const Key('console_page_title'),
-            style: TextStyle(
-              color: accentColor,
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          if (endpoint != null && endpoint.isNotEmpty) ...<Widget>[
-            const SizedBox(width: 10),
+          if (activeFolder != null)
             Expanded(
-              child: Text(
-                endpoint,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: ColorUtils.withAlphaFactor(Colors.white, 0.48),
-                  fontSize: 11.5,
-                ),
+              child: Row(
+                children: <Widget>[
+                  Flexible(
+                    flex: 3,
+                    child: _buildFolderHeaderChip(activeFolder, accentColor),
+                  ),
+                  if (endpoint != null && endpoint.isNotEmpty) ...<Widget>[
+                    const SizedBox(width: 10),
+                    Flexible(
+                      flex: 2,
+                      child: Text(
+                        endpoint,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: ColorUtils.withAlphaFactor(Colors.white, 0.48),
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            )
+          else ...<Widget>[
+            Text(
+              pageTitle,
+              key: const Key('console_page_title'),
+              style: TextStyle(
+                color: accentColor,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
               ),
             ),
-          ] else
-            const Spacer(),
+            if (endpoint != null && endpoint.isNotEmpty) ...<Widget>[
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  endpoint,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: ColorUtils.withAlphaFactor(Colors.white, 0.48),
+                    fontSize: 11.5,
+                  ),
+                ),
+              ),
+            ] else
+              const Spacer(),
+          ],
           if (controller.nightDimEnabled)
             Padding(
               padding: const EdgeInsets.only(right: 6),
@@ -340,6 +434,79 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
             onPressed: _openSettings,
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildFolderHeaderChip(ConsoleButton folder, Color accentColor) {
+    final folderColor = ColorUtils.parseHexColor(
+      folder.color,
+      fallback: accentColor,
+    );
+
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(999),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: const Key('folder_header_back_button'),
+        onTap: _exitFolder,
+        splashColor: ColorUtils.withAlphaFactor(folderColor, 0.25),
+        highlightColor: ColorUtils.withAlphaFactor(Colors.white, 0.08),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            color: Color.alphaBlend(
+              ColorUtils.withAlphaFactor(folderColor, 0.22),
+              ColorUtils.withAlphaFactor(DarkGlassPalette.surfaceBase, 0.72),
+            ),
+            border: Border.all(
+              color: ColorUtils.withAlphaFactor(folderColor, 0.62),
+              width: 1.0,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                Icons.arrow_back_ios_new_rounded,
+                size: 11,
+                color: Color.lerp(folderColor, Colors.white, 0.6) ??
+                    Colors.white,
+              ),
+              const SizedBox(width: 5),
+              ConsoleButtonIcon(
+                button: folder,
+                foregroundColor: const Color(0xFFF8FAFC),
+                connectionConfig: widget.controller.config,
+                iconCacheService: _iconCacheService,
+                imageSize: 16,
+                borderRadius: 4,
+                emojiFontSize: 13,
+                fallbackIconSize: 14,
+                fallbackIconColor:
+                    Color.lerp(folderColor, Colors.white, 0.5) ?? Colors.white,
+                enableTestKeys: false,
+              ),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  folder.label,
+                  key: const Key('active_folder_title'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Color(0xFFF8FAFC),
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    height: 1.1,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -390,7 +557,11 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
     );
   }
 
-  Widget _buildQuickLaunchPage(BuildContext context, Color accentColor) {
+  Widget _buildQuickLaunchPage(
+    BuildContext context,
+    Color accentColor, {
+    ConsoleButton? activeFolder,
+  }) {
     final controller = widget.controller;
 
     if (!controller.hasConfig) {
@@ -479,6 +650,14 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
       );
     }
 
+    if (activeFolder != null) {
+      return _buildFolderSubGrid(
+        activeFolder,
+        enabled: controller.isConnected,
+        accentColor: accentColor,
+      );
+    }
+
     return _buildButtonGrid(
       buttons,
       enabled: controller.isConnected,
@@ -525,13 +704,88 @@ class _ConsoleScreenState extends State<ConsoleScreen> {
               return _buildEmptySlot(index, accentColor);
             }
             final button = buttons[index];
+            if (button.isFolder) {
+              return ActionButtonTile(
+                key: Key('action_tile_${button.id}'),
+                button: button,
+                visualState: ActionButtonVisualState.idle,
+                enabled: enabled,
+                accentColor: accentColor,
+                connectionConfig: widget.controller.config,
+                iconCacheService: _iconCacheService,
+                onTap: () => _enterFolder(button),
+              );
+            }
             return ActionButtonTile(
               key: Key('action_tile_${button.id}'),
               button: button,
               visualState: widget.controller.buttonStateFor(button.id),
               enabled: enabled,
               accentColor: accentColor,
+              connectionConfig: widget.controller.config,
+              iconCacheService: _iconCacheService,
               onTap: () => widget.controller.triggerAction(button.id),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildFolderSubGrid(
+    ConsoleButton folder, {
+    required bool enabled,
+    required Color accentColor,
+  }) {
+    final children = folder.children
+        .where((ConsoleButton child) => !child.isFolder)
+        .take(_folderMaxChildren)
+        .toList(growable: false);
+
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final rawTileWidth =
+            (constraints.maxWidth - _gridSpacing * (_gridColumns - 1)) /
+                _gridColumns;
+        final rawTileHeight =
+            (constraints.maxHeight - _gridSpacing * (_gridRows - 1)) /
+                _gridRows;
+        final tileWidth = rawTileWidth > 1 ? rawTileWidth : 1.0;
+        final tileHeight = rawTileHeight > 1 ? rawTileHeight : 1.0;
+        final aspectRatio = tileWidth / tileHeight;
+
+        return GridView.builder(
+          key: Key('folder_sub_grid_${folder.id}'),
+          padding: EdgeInsets.zero,
+          physics: const NeverScrollableScrollPhysics(),
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: _gridColumns,
+            crossAxisSpacing: _gridSpacing,
+            mainAxisSpacing: _gridSpacing,
+            childAspectRatio: aspectRatio,
+          ),
+          itemCount: _gridSlotCount,
+          itemBuilder: (BuildContext context, int index) {
+            if (index == _gridSlotCount - 1) {
+              return FolderBackTile(
+                key: const Key('folder_back_tile'),
+                accentColor: accentColor,
+                onTap: _exitFolder,
+              );
+            }
+            if (index >= children.length) {
+              return _buildEmptySlot(index, accentColor);
+            }
+            final child = children[index];
+            return ActionButtonTile(
+              key: Key('action_tile_${child.id}'),
+              button: child,
+              visualState: widget.controller.buttonStateFor(child.id),
+              enabled: enabled,
+              accentColor: accentColor,
+              connectionConfig: widget.controller.config,
+              iconCacheService: _iconCacheService,
+              onTap: () => widget.controller.triggerAction(child.id),
             );
           },
         );

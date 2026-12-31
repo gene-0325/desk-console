@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:desk_console/models/protocol_messages.dart';
 import 'package:desk_console/services/ws_client.dart';
+import 'package:desk_console/ui/widgets/agy_usage_card.dart';
 import 'package:desk_console/ui/widgets/ai_sessions_card.dart';
 import 'package:desk_console/ui/widgets/glass_surface.dart';
 import 'package:desk_console/ui/widgets/sparkline_chart.dart';
@@ -21,12 +22,21 @@ class MetricsPage extends StatelessWidget {
     required this.accentColor,
     this.onOpenSettings,
     this.nowProvider,
+    this.agyCountdownRefreshInterval = const Duration(seconds: 30),
   });
 
   final DeskConsoleController controller;
   final Color accentColor;
   final VoidCallback? onOpenSettings;
   final DateTime Function()? nowProvider;
+  final Duration agyCountdownRefreshInterval;
+
+  /// Agents whose unreadable process-detection cards are replaced by
+  /// [AgyUsageCard] in Protocol v0.5 (Codex remains in [AiSessionsCard]).
+  static const Set<String> _replacedProcessAgents = <String>{
+    'claude',
+    'antigravity',
+  };
 
   static const Color _cpuColor = Color(0xFF38BDF8);
   static const Color _memoryColor = Color(0xFF818CF8);
@@ -34,101 +44,240 @@ class MetricsPage extends StatelessWidget {
   static const Color _netUpColor = Color(0xFFC084FC);
   static const Color _gpuColor = Color(0xFF10B981);
 
+  List<AiSessionInfo> _visibleAiSessions() {
+    return controller.aiSessions
+        .where(
+          (AiSessionInfo s) =>
+              !_replacedProcessAgents.contains(s.agent.trim().toLowerCase()),
+        )
+        .toList(growable: false);
+  }
+
+  Widget _buildAgyUsageCard(AgyUsageMessage usage) {
+    return AgyUsageCard(
+      usage: usage,
+      accentColor: accentColor,
+      isRefreshing: controller.isAgyUsageRefreshing,
+      cooldownRemainingSeconds: controller.agyCooldownRemainingSeconds,
+      canRefresh: controller.isConnected,
+      refreshErrorMessage: controller.agyRefreshErrorMessage,
+      onRefresh: controller.refreshAgyUsage,
+      nowProvider: nowProvider,
+      countdownRefreshInterval: agyCountdownRefreshInterval,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final metrics = controller.latestMetrics;
-    final aiSessions = controller.aiSessions;
+    final aiSessions = _visibleAiSessions();
+    final agyUsage = controller.agyUsage;
     final hasAiSessions = aiSessions.isNotEmpty;
+    final hasAgyUsage = agyUsage != null;
 
     if (metrics == null) {
-      if (!hasAiSessions) {
+      if (!hasAiSessions && !hasAgyUsage) {
         return _buildWaitingState();
       }
-      return Column(
-        children: <Widget>[
-          Expanded(child: _buildWaitingState()),
-          const SizedBox(height: 8),
-          AiSessionsCard(
-            sessions: aiSessions,
-            accentColor: accentColor,
-            note: controller.aiSessionsNote,
-            nowProvider: nowProvider,
-          ),
-        ],
+      if (!hasAgyUsage) {
+        return Column(
+          children: <Widget>[
+            Expanded(child: _buildWaitingState()),
+            const SizedBox(height: 8),
+            AiSessionsCard(
+              sessions: aiSessions,
+              accentColor: accentColor,
+              note: controller.aiSessionsNote,
+              nowProvider: nowProvider,
+            ),
+          ],
+        );
+      }
+      return SingleChildScrollView(
+        key: const Key('metrics_scroll_view'),
+        physics: const BouncingScrollPhysics(),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            if (!controller.isConnected) ...<Widget>[
+              _buildDisconnectedBanner(),
+              const SizedBox(height: 8),
+            ],
+            _buildAgyUsageCard(agyUsage),
+            if (hasAiSessions) ...<Widget>[
+              const SizedBox(height: 8),
+              AiSessionsCard(
+                sessions: aiSessions,
+                accentColor: accentColor,
+                note: controller.aiSessionsNote,
+                nowProvider: nowProvider,
+              ),
+            ],
+            const SizedBox(height: 8),
+            _buildWaitingState(),
+          ],
+        ),
       );
     }
 
     final isStale = !controller.isConnected;
     final hasGpu = metrics.gpu != null;
-    final cardPadding = hasAiSessions ? 10.0 : 14.0;
-    final rowGap = hasAiSessions ? 8.0 : 10.0;
+    final compact = hasAiSessions || hasAgyUsage;
+    final cardPadding = compact ? 10.0 : 14.0;
+    final rowGap = compact ? 8.0 : 10.0;
 
-    return Column(
-      children: <Widget>[
-        if (isStale) ...<Widget>[
-          _buildDisconnectedBanner(),
-          SizedBox(height: rowGap),
-        ],
-        Expanded(
-          flex: 5,
-          child: Row(
-            children: <Widget>[
-              Expanded(
-                child: _buildCpuCard(
-                  metrics,
-                  cardPadding: cardPadding,
-                  compact: hasAiSessions,
+    if (!hasAgyUsage) {
+      return Column(
+        children: <Widget>[
+          if (isStale) ...<Widget>[
+            _buildDisconnectedBanner(),
+            SizedBox(height: rowGap),
+          ],
+          Expanded(
+            flex: 5,
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: _buildCpuCard(
+                    metrics,
+                    cardPadding: cardPadding,
+                    compact: compact,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _buildMemoryCard(
-                  metrics,
-                  cardPadding: cardPadding,
-                  compact: hasAiSessions,
-                ),
-              ),
-            ],
-          ),
-        ),
-        SizedBox(height: rowGap),
-        Expanded(
-          flex: 5,
-          child: Row(
-            children: <Widget>[
-              Expanded(
-                flex: hasGpu ? 6 : 1,
-                child: _buildNetworkCard(
-                  metrics,
-                  cardPadding: cardPadding,
-                  compact: hasAiSessions,
-                ),
-              ),
-              if (hasGpu) ...<Widget>[
                 const SizedBox(width: 10),
                 Expanded(
-                  flex: 5,
-                  child: _buildGpuCard(
+                  child: _buildMemoryCard(
                     metrics,
-                    metrics.gpu!,
                     cardPadding: cardPadding,
-                    compact: hasAiSessions,
+                    compact: compact,
                   ),
+                ),
+              ],
+            ),
+          ),
+          SizedBox(height: rowGap),
+          Expanded(
+            flex: 5,
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  flex: hasGpu ? 6 : 1,
+                  child: _buildNetworkCard(
+                    metrics,
+                    cardPadding: cardPadding,
+                    compact: compact,
+                  ),
+                ),
+                if (hasGpu) ...<Widget>[
+                  const SizedBox(width: 10),
+                  Expanded(
+                    flex: 5,
+                    child: _buildGpuCard(
+                      metrics,
+                      metrics.gpu!,
+                      cardPadding: cardPadding,
+                      compact: compact,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          if (hasAiSessions) ...<Widget>[
+            SizedBox(height: rowGap),
+            AiSessionsCard(
+              sessions: aiSessions,
+              accentColor: accentColor,
+              note: controller.aiSessionsNote,
+              nowProvider: nowProvider,
+            ),
+          ],
+        ],
+      );
+    }
+
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final metricRowHeight =
+            (constraints.maxHeight * 0.25).clamp(136.0, 162.0);
+
+        return SingleChildScrollView(
+          key: const Key('metrics_scroll_view'),
+          physics: const BouncingScrollPhysics(),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              if (isStale) ...<Widget>[
+                _buildDisconnectedBanner(),
+                SizedBox(height: rowGap),
+              ],
+              SizedBox(
+                height: metricRowHeight,
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: _buildCpuCard(
+                        metrics,
+                        cardPadding: cardPadding,
+                        compact: true,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: _buildMemoryCard(
+                        metrics,
+                        cardPadding: cardPadding,
+                        compact: true,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              SizedBox(height: rowGap),
+              SizedBox(
+                height: metricRowHeight,
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      flex: hasGpu ? 6 : 1,
+                      child: _buildNetworkCard(
+                        metrics,
+                        cardPadding: cardPadding,
+                        compact: true,
+                      ),
+                    ),
+                    if (hasGpu) ...<Widget>[
+                      const SizedBox(width: 10),
+                      Expanded(
+                        flex: 5,
+                        child: _buildGpuCard(
+                          metrics,
+                          metrics.gpu!,
+                          cardPadding: cardPadding,
+                          compact: true,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              SizedBox(height: rowGap),
+              _buildAgyUsageCard(agyUsage),
+              if (hasAiSessions) ...<Widget>[
+                SizedBox(height: rowGap),
+                AiSessionsCard(
+                  sessions: aiSessions,
+                  accentColor: accentColor,
+                  note: controller.aiSessionsNote,
+                  nowProvider: nowProvider,
                 ),
               ],
             ],
           ),
-        ),
-        if (hasAiSessions) ...<Widget>[
-          SizedBox(height: rowGap),
-          AiSessionsCard(
-            sessions: aiSessions,
-            accentColor: accentColor,
-            note: controller.aiSessionsNote,
-            nowProvider: nowProvider,
-          ),
-        ],
-      ],
+        );
+      },
     );
   }
 

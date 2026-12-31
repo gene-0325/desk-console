@@ -1,6 +1,6 @@
-# desk-console 通訊協定規格（Protocol v0.4）
+# desk-console 通訊協定規格（Protocol v0.7）
 
-> 狀態：正式實作規範（對應 M0＋M1＋M1.5＋M2，向下相容 v0.2 與 v0.3）
+> 狀態：正式實作規範（對應 M0＋M1＋M1.5＋M2＋M3＋Antigravity 額度顯示＋按鈕資料夾＋自定義按鈕 icon 圖片，向下相容 v0.2–v0.6）
 > 適用對象：`pc-agent/`（Windows Python 服務）、`app/`（Flutter 手機端）、`admin/`（電腦端編輯器介面）與社群第三方相容實作
 
 本文件定義 `desk-console` 手機端（Client）與電腦端服務（Server / `pc-agent`）之間的區網 WebSocket 通訊協定，以及 M1.5 新增之**僅限本機（localhost-only）**管理 HTTP API。核心原則為**「手機只負責顯示與觸控，電腦端負責執行白名單動作與讀取系統數據」**——手機端永遠不傳送可執行檔路徑、系統指令、命令列參數或網址。
@@ -20,10 +20,11 @@
 
 ### 向前與向下相容原則
 
-- **v0.4 向下相容 v0.2 與 v0.3**：
-  - `hello.protocol_version` 為 `"0.2"`、`"0.3"` 或省略時，Server 仍允許連線並正常運作。
+- **v0.7 向下相容 v0.2–v0.6**：
+  - `hello.protocol_version` 為 `"0.2"`–`"0.6"` 或省略時，Server 仍允許連線並正常運作。
+  - `config.yaml` 中舊格式按鈕省略 `kind`、`children` 或 `icon_image` 時，Server 一律視為一般動作按鈕（`kind: "action"`、使用 `icon` emoji），既有設定不需修改即可照常運作。
   - `welcome.theme` 與 `buttons_updated.theme` 為選配欄位；若未提供，Client 套用內建預設主題（`style: "dark_glass"`, `accent: "#38BDF8"`）。
-  - 舊版 v0.2／v0.3 Client 若未實作 `buttons_updated`、`metrics` 或 `ai_sessions`，應依向前相容原則安全忽略，不可中斷連線。
+  - 舊版 Client 若未實作 `buttons_updated`、`metrics`、`ai_sessions`、`agy_usage`、`kind: "folder"` 或 `icon_image`，應依向前相容原則安全忽略，不可中斷連線。
 - 接收端遇到未定義的額外欄位時應忽略，不可因此崩潰。
 - Client 若收到尚未實作的訊息 `type`，應安全忽略而不中斷連線。
 
@@ -53,7 +54,11 @@ Client (Flutter App)                      Server (pc-agent)                 Admi
         │    (不重連即時重繪 4×3 與主題)           │                                    │
         │                                         │                                    │
         │◄── metrics { cpu, memory, net, gpu? } ──┤ (每秒推送；僅在有連線客戶端時)       │
-        │◄── ai_sessions { sessions, note? } ─────┤ (每 5 秒或狀態變更推送；純唯讀)      │
+        │◄── ai_sessions { sessions, note? } ─────┤ (每 5 秒推送；保留 Codex 唯讀偵測)   │
+        │◄── agy_usage { ok, fetched_at, groups } ┤ (3 分鐘快取推送；失敗保留上次資料)   │
+        │                                         │                                    │
+        ├──── refresh_agy_usage { request_id } ──►│ (略過快取；30 秒冷卻限制)            │
+        │◄── agy_usage_refresh_result { ok, ... } ┤ (+ 廣播最新 agy_usage)             │
         │                                         │                                    │
         ├──── ping { timestamp } (每 15 秒) ──────►│                                    │
         │◄─── pong { timestamp } ─────────────────┤ (逾時 10 秒 → 斷線並指數退避重連)      │
@@ -93,8 +98,8 @@ Client 在連線建立後應**立即**發送 `hello` 進行身分驗證：
 {
   "type": "hello",
   "token": "<pairing-token>",
-  "app_version": "0.3.0",
-  "protocol_version": "0.4"
+  "app_version": "0.7.0",
+  "protocol_version": "0.7"
 }
 ```
 
@@ -102,8 +107,8 @@ Client 在連線建立後應**立即**發送 `hello` 進行身分驗證：
 |---|---|---|---|
 | `type` | string | 是 | 固定為 `"hello"` |
 | `token` | string | 是 | 與電腦端 `config.yaml` 中 `server.token` 相符的配對 token |
-| `app_version` | string | 是 | Client App 版本字串（例如 `"0.3.0"`） |
-| `protocol_version` | string | 否（接收端預設 `"0.2"`） | Client 支援的協定版本，v0.4 實作建議明確填寫 `"0.4"`（Server 仍相容 `"0.2"` 與 `"0.3"`） |
+| `app_version` | string | 是 | Client App 版本字串（例如 `"0.7.0"`） |
+| `protocol_version` | string | 否（接收端預設 `"0.2"`） | Client 支援的協定版本，v0.7 實作建議明確填寫 `"0.7"`（Server 仍相容 `"0.2"`–`"0.6"`） |
 
 ### 4.3 Token 驗證規則
 
@@ -123,14 +128,31 @@ Client 在連線建立後應**立即**發送 `hello` 進行身分驗證：
 {
   "type": "welcome",
   "ok": true,
-  "server_version": "0.3.0",
-  "protocol_version": "0.4",
+  "server_version": "0.6.0",
+  "protocol_version": "0.6",
   "buttons": [
     {
       "id": "browser",
+      "kind": "action",
       "label": "瀏覽器",
       "icon": "🌐",
       "color": "#2563EB"
+    },
+    {
+      "id": "folder_work",
+      "kind": "folder",
+      "label": "工作工具",
+      "icon": "📁",
+      "color": "#0F766E",
+      "children": [
+        {
+          "id": "editor",
+          "kind": "action",
+          "label": "VS Code",
+          "icon": "💻",
+          "color": "#007ACC"
+        }
+      ]
     }
   ],
   "theme": {
@@ -144,21 +166,24 @@ Client 在連線建立後應**立即**發送 `hello` 進行身分驗證：
 |---|---|---|---|
 | `type` | string | 是 | 固定為 `"welcome"` |
 | `ok` | boolean | 是 | 固定為 `true` |
-| `server_version` | string | 是 | Server 版本字串（例如 `"0.3.0"`） |
-| `protocol_version` | string | 是 | Server 使用的協定版本（`"0.4"`） |
-| `buttons` | array | 是 | 按鈕顯示清單；順序即為 App 顯示順序（可為空陣列 `[]`） |
+| `server_version` | string | 是 | Server 版本字串（例如 `"0.7.0"`） |
+| `protocol_version` | string | 是 | Server 使用的協定版本（`"0.7"`） |
+| `buttons` | array | 是 | 頂層按鈕與資料夾顯示清單；順序即為 App 顯示順序（可為空陣列 `[]`） |
 | `theme` | object | 否 | 選配主題物件（見第 3 節）；省略時 Client 採用預設 `dark_glass` / `#38BDF8` |
 
-#### `buttons[]` 顯示元素結構（WebSocket 專用）
+#### `buttons[]` 顯示元素結構（WebSocket 專用，v0.7 支援按鈕資料夾與自訂圖片 icon）
 
 | 欄位 | 型別 | 必填 | 說明 |
 |---|---|---|---|
-| `id` | string | 是 | 按鈕唯一識別碼（對應 `action.action_id`） |
-| `label` | string | 是 | 顯示於按鈕上的名稱 |
-| `icon` | string | 是 | Emoji 或圖示代號字串（例如 `"🌐"`） |
+| `id` | string | 是 | 唯一識別碼（所有頂層按鈕、資料夾與子按鈕全域不重複；一般動作按鈕與資料夾子按鈕之 `id` 對應 `action.action_id`） |
+| `kind` | string | 否（預設 `"action"`） | 按鈕類型：`"action"`（一般白名單快速啟動按鈕）或 `"folder"`（按鈕資料夾，僅限頂層，深度限一層） |
+| `label` | string | 是 | 顯示於按鈕或資料夾上的名稱 |
+| `icon` | string | 是 | Emoji 或圖示代號字串（例如 `"🌐"`、`"📁"`）；亦作為自訂圖片缺失或載入失敗時的 fallback |
+| `icon_image` | string \| null | 否 | v0.7 新增：由系統產生的自訂圖片檔名（嚴格符合 `^icon_[a-f0-9]{16}\.(png\|jpg\|webp)$`，不含任何路徑）；手機端透過 `GET http://<host>:<port>/icons/<icon_image>`（帶 `Authorization: Bearer <token>`）取得並快取，缺失或載入失敗自動 fallback 回 `icon` emoji。 |
 | `color` | string | 是 | 十六進位底色碼（例如 `"#2563EB"`） |
+| `children` | array | 僅 `kind: "folder"` | 資料夾內子按鈕顯示清單（最多 **11** 顆，對應 4×3 子格扣除右下角固定「上一頁」返回鍵）；子項目僅允許 `kind: "action"`（嚴禁巢狀資料夾），且僅含顯示中繼資料（`id`、`kind`、`label`、`icon`、選填 `icon_image`、`color`）。一般動作按鈕省略此欄位。 |
 
-> **安全規定**：`welcome.buttons` 與 `buttons_updated.buttons` **僅能包含顯示中繼資料**（`id`、`label`、`icon`、`color`）。Server **絕對不可**將本機執行檔路徑、命令列參數（`args`）、資料夾路徑、目標 URL（`target`）或 `token` 透過 WebSocket 傳給 Client。
+> **安全規定**：`welcome.buttons`、`buttons_updated.buttons` 與資料夾內 `children[]` **僅能包含顯示中繼資料**（`id`、`kind`、`label`、`icon`、選填安全檔名 `icon_image`、`color`，資料夾另含 `children`）。Server **絕對不可**將本機執行檔路徑、命令列參數（`args`）、資料夾路徑、目標 URL（`target`）或 `token` 透過 WebSocket 傳給 Client。資料夾僅為版面組織，不可被當作 `action_id` 執行。
 
 ---
 
@@ -187,12 +212,15 @@ Client 在連線建立後應**立即**發送 `hello` 進行身分驗證：
 | 欄位 | 型別 | 必填 | 說明 |
 |---|---|---|---|
 | `type` | string | 是 | 固定為 `"buttons_updated"` |
-| `buttons` | array | 是 | 完整的新按鈕顯示清單（結構與 `welcome.buttons` 相同，**僅含** `id`、`label`、`icon`、`color`） |
+| `buttons` | array | 是 | 完整的新按鈕與資料夾顯示清單（結構與 `welcome.buttons` 相同，**僅含**顯示中繼資料，資料夾含 `children[]`） |
 | `theme` | object | 否 | 更新後的主題設定（見第 3 節）；若省略則保留目前主題或預設主題 |
 
 ### Client 處理規範
 
 - 收到 `buttons_updated` 後，Client 應在現有畫面上**原地更新** 4×3 按鈕格與主題樣式，**不可中斷 WebSocket 連線，也不可重載整頁造成明顯閃爍**。
+- 若 Client 目前正瀏覽某個資料夾子格：
+  - 若該資料夾 `id` 仍存在於最新 `buttons` 中，原地更新資料夾標題與子按鈕，維持在該資料夾內。
+  - 若該資料夾已被刪除，安全返回頂層 4×3 畫面，不可崩潰。
 - Server 在廣播時若遇到單一 Client 傳送失敗或已斷線，應安全移除該失效連線並繼續推送給其餘已驗證 Client，不得影響其他連線或儲存結果。
 
 ---
@@ -283,11 +311,12 @@ Server 處理完 `action` 後，必須回覆對應相同 `request_id` 的 `actio
 
 ### 6.5 白名單執行規則
 
-- `pc-agent` **只允許**執行已定義於電腦端 `config.yaml` 的 `action_id`。
-- MVP／M1.5 僅支援三種白名單動作類型：
-  - `launch`：啟動指定本機執行檔（可搭配設定檔中預先定義的 `args` 字串陣列，以 `shell=False` 執行，不透過 shell 解析任意字串）。
-  - `url`：以系統預設瀏覽器開啟設定檔中指定的 `http://` 或 `https://` 網址。
-  - `folder`：以檔案總管開啟設定檔中指定的本機資料夾。
+- `pc-agent` **只允許**執行已定義於電腦端 `config.yaml` 的可執行動作 `action_id`（包含頂層 `kind: "action"` 按鈕，以及頂層 `kind: "folder"` 資料夾下 `children[]` 中的子按鈕）。
+- 資料夾本身（`kind: "folder"`）僅用於手機與編輯器的版面分組，**不納入可執行白名單**；若收到以資料夾 `id` 發出的 `action` 請求，Server 必須拒絕並回傳 `ok: false` 與 `error_code: "UNKNOWN_ACTION"`。
+- 白名單動作類型僅支援三種：
+  - `launch`：啟動指定本機執行檔（`.exe` 採 `shell=False` 搭配預定義 `args` 執行；`.lnk`／`.url`／一般檔案走 `os.startfile()`）。
+  - `url`：開啟設定檔中指定的合法 URL（包含 `http://`、`https://` 與既有支援之 `steam://` 等白名單 URI scheme）。
+  - `folder`：以檔案總管開啟設定檔中指定的本機資料夾（注意：`action.type == "folder"` 為開啟本機目錄，與按鈕分組 `kind == "folder"` 獨立不衝突）。
 - 收到未知 `action_id` 時，**絕不執行任何程式或系統呼叫**，直接回傳 `ok: false` 與 `error_code: "UNKNOWN_ACTION"`。
 
 ---
@@ -351,18 +380,21 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
 
 ### 9.1 本機存取強制限制（Security Enforcement）
 
-- 所有管理路由（`/admin`、`/admin/*`、`/api/buttons`、`/api/browse`）**僅允許 loopback 來源連線**（IPv4 `127.0.0.1`、IPv6 `::1` 或測試環境之 `testclient`／`localhost`）。
+- 所有管理路由（`/admin`、`/admin/*`、`/api/buttons`、`/api/browse`、`/api/icons`、`/api/icons/*`）**僅允許 loopback 來源連線**（IPv4 `127.0.0.1`、IPv6 `::1` 或測試環境之 `testclient`／`localhost`）。
 - 任何來自區網其他裝置或非 loopback IP 的請求，Server **必須拒絕並回傳 HTTP `403 Forbidden`**（不允許繞過或依賴可偽造的 `Host`／`X-Forwarded-For` 標頭放行）。
 - **嚴禁洩漏 Token**：所有管理 HTTP API 回應皆**不可**包含 `token` 或 `server.token`；編輯器儲存設定時不得覆寫或清除既有 `server.token`。
 
 ### 9.2 端點總覽
 
-| 方法 | 路徑 | 說明 |
-|---|---|---|
-| `GET` | `/admin`（及 `/admin/<asset>`） | 提供 `admin/` 靜態編輯器頁面（`index.html`、`styles.css`、`app.js`） |
-| `GET` | `/api/buttons` | 讀取完整按鈕設定（含 `action`）、主題設定與目前連線手機數 |
-| `PUT` | `/api/buttons` | 驗證、備份、原子寫入 `config.yaml`，並推播 `buttons_updated` |
-| `GET` | `/api/browse?path=...&mode=file\|folder\|all` | 瀏覽本機磁碟、資料夾與檔案以挑選路徑 |
+| 方法 | 路徑 | 權限 | 說明 |
+|---|---|---|---|
+| `GET` | `/admin`（及 `/admin/<asset>`） | localhost-only | 提供 `admin/` 靜態編輯器頁面（`index.html`、`styles.css`、`app.js`） |
+| `GET` | `/api/buttons` | localhost-only | 讀取完整按鈕設定（含 `action`、`children`、`icon_image`）、主題設定與目前連線手機數 |
+| `PUT` | `/api/buttons` | localhost-only | 驗證、備份、原子寫入 `config.yaml`、清理已被移除按鈕／取代之孤立 icon 檔，並推播 `buttons_updated` |
+| `GET` | `/api/browse?path=...&mode=file\|folder\|all` | localhost-only | 瀏覽本機磁碟、資料夾與檔案以挑選路徑 |
+| `POST` | `/api/icons` | localhost-only | 上傳自訂按鈕圖片（v0.7）：驗證真實檔頭（PNG/JPG/WebP）、大小與像素尺寸，系統產生檔名存入 `pc-agent/icons/` |
+| `DELETE` | `/api/icons/{filename}` | localhost-only | 刪除尚未被目前儲存設定引用之暫存自訂 icon 檔（編輯器取消／移除未儲存圖片時用） |
+| `GET` | `/icons/{filename}` | loopback 或區網 Bearer token | 讀取已上傳之按鈕 icon 圖片（本機編輯器 loopback 直接預覽；區網手機帶 `Authorization: Bearer <token>` 常數時間驗證，未授權回 `401`） |
 
 ### 9.3 `GET /api/buttons`
 
@@ -426,20 +458,27 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
 }
 ```
 
-- **按鈕欄位規則**：
-  - `id`：必填、去空白後不可為空、清單內不可重複。
+- **按鈕與資料夾欄位規則（v0.6）**：
+  - `id`：必填、去空白後不可為空；**頂層按鈕、資料夾與所有子按鈕之 `id` 須全域唯一，不可重複**。
+  - `kind`：選填（省略時預設 `"action"`，向下相容舊版 `config.yaml` 與舊編輯器請求）；僅允許 `"action"` 或 `"folder"`。
   - `label`：必填、不可為空。
-  - `icon`：字串（Emoji 或文字）。
+  - `icon`：字串（Emoji 或文字；亦作為圖片 fallback）。
+  - `icon_image`：選填字串或 `null`；非空時必須嚴格符合 `^icon_[a-f0-9]{16}\.(png|jpg|webp)$`（拒絕任何含路徑分隔符或 `..` 之字串回傳 HTTP `400`）。若指定檔名於本機 `pc-agent/icons/` 不存在，不阻擋儲存但可寫入 `warnings`，手機端載入失敗會自動 fallback 回 `icon` emoji。
   - `color`：十六進位色碼（如 `#2563EB`）。
-  - `action.type`：僅限 `"launch"`、`"url"`、`"folder"`。
-  - `action.target`：必填非空字串；若 `type` 為 `"url"`，必須為合法的 `http://` 或 `https://` 網址。
-  - `action.args`：選配 `string[]`（僅 `launch` 使用，省略時視為 `[]`）。
+  - **當 `kind` 為 `"action"`（或省略）時**：
+    - `action` 必填：`action.type` 僅限 `"launch"`、`"url"`、`"folder"`；`action.target` 必填非空字串；`action.args` 選配 `string[]`（僅 `launch` 使用，省略時視為 `[]`）。
+    - 不得攜帶非空 `children`。
+  - **當 `kind` 為 `"folder"` 時（僅限頂層）**：
+    - `children`：選填陣列（省略時視為 `[]`），最多 **11** 顆子按鈕（保留子格右下角固定「上一頁」返回鍵）。
+    - `children[]` 內每顆子按鈕皆須符合 `kind: "action"` 規則；**嚴禁於 `children[]` 內放置 `kind: "folder"`（深度限一層）**，違者回傳 HTTP `400` 或 `422`。
+    - 資料夾本身不需 `action` 欄位（忽略或不允許攜帶可執行 `action`）。
 - **寫入與同步流程**：
-  1. 驗證失敗回傳 HTTP `400` 或 `422` 並附明確錯誤說明，不更動檔案。
-  2. 針對 `launch`／`folder` 檢查目標路徑是否存在；若不存在**不阻擋儲存**，而是寫入回應的 `warnings` 陣列提示使用者。
+  1. 驗證失敗（含重複 id、巢狀資料夾、子按鈕超過 11 顆、無效 `kind` 或缺少 `action`）回傳 HTTP `400` 或 `422` 並附明確錯誤說明，不更動檔案。
+  2. 針對所有頂層與資料夾子按鈕之 `launch`／`folder` 檢查目標路徑是否存在；若不存在**不阻擋儲存**，而是寫入回應的 `warnings` 陣列提示使用者。
   3. 保留既有 `server` 區塊（含 `server.token`，統一存於 `server.token`），寫入前先將舊版 `config.yaml` 備份至 `pc-agent/backups/`（檔名含時間戳，保留最近數份）。
   4. 採原子寫入（先寫入暫存檔再取代 `config.yaml`），避免半途失敗造成設定損毀。
-  5. 更新記憶體中白名單執行器，並立即透過 WebSocket 向所有已驗證 Client 推播 `buttons_updated`。
+  5. **清理不再使用的 icon 檔案**：比對儲存前與儲存後設定中所有被引用（頂層＋資料夾子按鈕）的 `icon_image` 集合；任何原設定引用、但新設定不再引用的 `pc-agent/icons/<filename>` 檔案須自動從本機刪除（忽略已不存在的檔案，不因刪檔失敗中斷儲存）。
+  6. 更新記憶體中白名單執行器（索引頂層 `action` 按鈕＋所有資料夾內 `children` 動作按鈕，排除資料夾本身），並立即透過 WebSocket 向所有已驗證 Client 推播 `buttons_updated`。
 
 #### 成功回應（`200 OK`）
 
@@ -511,6 +550,47 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
 | `entries[].is_dir` | boolean | 是否為資料夾（或磁碟根目錄） |
 | `entries[].ext` | string | 小寫副檔名（例如 `".exe"`）；資料夾為 `""` |
 
+### 9.6 自訂按鈕 Icon 上傳與讀取（v0.7 新增）
+
+#### `POST /api/icons`（嚴格 localhost-only）
+
+- **權限**：僅允許 loopback 來源，非 loopback 回傳 HTTP `403 Forbidden`。
+- **請求格式**：原始二進位圖片內容（`Request.body()`，不依賴 `python-multipart`；前端可直接以 `fetch('/api/icons', { method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file })` 送出）。
+- **嚴格驗證（不信任副檔名與 `Content-Type`）**：
+  1. **檔案大小限制**：不可為空，上限 **512 KB**（`524,288` bytes）；超過回傳 HTTP `413 Payload Too Large`（或 `400`）。
+  2. **真實檔案類型（Magic Bytes 驗證）**：僅接受真實格式為 **PNG**（`\x89PNG\r\n\x1a\n` + `IHDR`）、**JPEG**（`\xff\xd8` + 合法 SOF 段）或 **WebP**（`RIFF....WEBP` + `VP8 ` / `VP8L` / `VP8X`）之圖片；偽裝副檔名（例如文字檔或 SVG 改名 `.png`）必須拒絕並回傳 HTTP `400 Bad Request`。
+  3. **圖片像素尺寸限制**：寬與高皆須介於 **`1` 至 `1024` 像素**之間（含）；超出或標頭損毀回傳 HTTP `400 Bad Request`。
+  4. **系統產生檔名**：嚴禁使用使用者上傳檔名；由系統產生 `icon_<16位隨機小寫hex>.<真實副檔名>`（副檔名僅限 `png`、`jpg`、`webp`），原子寫入 `pc-agent/icons/`（該目錄已加入 `.gitignore`，絕不進 git）。
+- **成功回應（`200 OK`）**：
+
+```json
+{
+  "ok": true,
+  "filename": "icon_a1b2c3d4e5f67890.png",
+  "url": "/icons/icon_a1b2c3d4e5f67890.png",
+  "mime_type": "image/png",
+  "width": 256,
+  "height": 256,
+  "size_bytes": 18432
+}
+```
+
+#### `DELETE /api/icons/{filename}`（嚴格 localhost-only）
+
+- 僅允許 loopback 來源；`filename` 必須符合 `^icon_[a-f0-9]{16}\.(png|jpg|webp)$`。
+- 若該檔案目前仍被已儲存的 `config.yaml` 中任一按鈕引用，回傳 HTTP `409 Conflict` 避免誤刪；否則刪除檔案（若不存在亦安全回傳 `200 OK` `{ "ok": true, "deleted": false }`）。
+
+#### `GET /icons/{filename}`（loopback 直接預覽；區網須 Bearer Token）
+
+- **權限**：
+  - Loopback 來源（`127.0.0.1` / `::1` / `testclient`）：允許直接讀取，供本機編輯器 `<img src="/icons/...">` 預覽而無須暴露 token。
+  - 非 loopback（區網手機）：必須攜帶標頭 `Authorization: Bearer <token>`，並以常數時間比對（`hmac.compare_digest`）驗證與 `server.token` 相符；缺漏或錯誤回傳 HTTP `401 Unauthorized`。
+- **檔名安全**：嚴格匹配 `^icon_[a-f0-9]{16}\.(png|jpg|webp)$`，杜絕路徑遍歷；不合法回 `400`、檔案不存在回 `404`。
+- **回應標頭**：對應真實 `Content-Type`（`image/png`、`image/jpeg`、`image/webp`）、`Cache-Control: public, max-age=31536000, immutable`、`X-Content-Type-Options: nosniff`。
+- **手機端顯示與快取規範**：
+  - App 依目前連線設定組合 `http://<host>:<port>/icons/<icon_image>` 並附上 `Authorization: Bearer <token>` 下載，於記憶體與本機暫存目錄快取（以檔名為鍵）。
+  - 圖片缺失（404）、權限錯誤、斷線或解碼失敗時，**必須無縫 fallback 顯示按鈕原本的 `icon` emoji**，絕不可讓按鈕空白或崩潰。
+
 ---
 
 ## 10. 即時系統監測：`metrics`（Server → Client — M2 / v0.4 正式啟用）
@@ -579,12 +659,12 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
 
 ---
 
-## 11. 本機 AI Agent 唯讀狀態：`ai_sessions`（Server → Client — Package C Read-Only Status, v0.4）
+## 11. 本機 AI Agent 唯讀狀態：`ai_sessions`（Server → Client — v0.4 起啟用，v0.5 保留 Codex）
 
-> **Active in v0.4 — Strictly Read-Only（純唯讀監看）**
-> 本節定義本機 AI 開發代理（如 Antigravity、Codex、Claude Code，透過 Orca CLI 或本機檔案系統偵測）的**唯讀**執行狀態推播。
-> - **v0.4 嚴格限定為唯讀狀態顯示**：不包含任何 Allow／Deny 核准指令、不發送輸入至 Agent、不執行任何雲端 API 逆向工程。
-> - **推播頻率**：只要有至少 1 個已驗證 WebSocket Client 連線，`pc-agent` 每 **5 秒**（或於狀態變更時）推播一次 `ai_sessions`；若本機未安裝 Orca 或任何 AI Agent，應安全回傳空陣列 `"sessions": []` 而不報錯。
+> **Active in v0.4+ — Strictly Read-Only（純唯讀監看）**
+> 本節定義本機可偵測 AI 開發代理（v0.5 起保留 **Codex** 唯讀程序／工作階段偵測；無法透過程序偵測取得之 Claude／Antigravity 卡片由第 12 節 `agy_usage` 額度顯示取代）的**唯讀**執行狀態推播。
+> - **嚴格限定為唯讀狀態顯示**：不包含任何 Allow／Deny 核准指令、不發送輸入至 Agent、不執行任何雲端 API 逆向工程。
+> - **推播頻率**：只要有至少 1 個已驗證 WebSocket Client 連線，`pc-agent` 每 **5 秒**（或於狀態變更時）推播一次 `ai_sessions`；若本機未偵測到任何 AI Session，應安全回傳空陣列 `"sessions": []` 而不報錯。
 
 ### 11.1 訊息格式
 
@@ -627,13 +707,202 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
 
 ### 11.3 `ai_sessions` 隱私與安全強制規範
 
-- **嚴禁外洩敏感內容**：`ai_sessions` 透過區網 WebSocket 傳送時，**絕對不可**包含原始提示詞（prompt）、對話紀錄（chat transcripts）、助理回覆內容（assistant messages）、對話標題／預覽摘要、API 金鑰、OAuth／CSRF token、帳號電子郵件或任何包含使用者名稱之完整本機家目錄檔案路徑（例如 `C:\Users\...`）。
+- **嚴禁外洩敏感內容**：`ai_sessions` 透過區網 WebSocket 傳送時，**絕對不可**包含原始提示詞（prompt）、對話紀錄（chat transcripts）、助理回覆內容（assistant messages）、對話標題／預覽摘要、API 金鑰、OAuth／CSRF token、帳號電子郵件或任何包含使用者名稱之完整本機家目錄檔案路徑（例如 `%USERPROFILE%` 底下的任何路徑）。
 - **僅限白名單安全欄位**：Server 採集器必須以顯式白名單投影輸出欄位（`agent`、短 `workspace` basename、`state`、`last_activity_at`、`source`，以及選配之純數值本機 `quota`）。
 - **純唯讀無控制面**：v0.4 協定不定義任何由 Client 發往 Server 的 AI Agent 操控或核准（Allow／Deny）訊息。
 
 ---
 
-## 12. 安全規範（Security Rules）
+## 12. Antigravity 額度顯示：`agy_usage` 與手動重整（v0.5 新增）
+
+> **Active in v0.5**
+> `pc-agent` 透過本機已安裝之官方 CLI `agy usage --json` 讀取模型額度並快取於記憶體，取代原本讀不到的 Claude／Antigravity 程序偵測卡片（Codex 程序偵測仍保留於第 11 節 `ai_sessions`）。
+
+### 12.1 執行與快取邊界規則（Server 端強制要求）
+
+1. **安全執行方式**：
+   - 使用 `shutil.which("agy")` 尋找執行檔路徑；以 `subprocess.run([agy_path, "usage", "--json"], ...)` list 形式執行，**禁用 `shell=True`**（除非遇到無法直接執行的 Windows shim，且須先回報）。
+   - **逾時限制**：單次呼叫 `timeout = 10` 秒。
+   - **非阻塞背景執行**：必須於背景執行緒（如 `asyncio.to_thread` 或 `ThreadPoolExecutor`）執行，**絕對不可阻塞事件迴圈或 `metrics` 每秒推播**。
+   - 並發防重入：同一時間最多僅執行一次 `agy usage --json`，避免重複觸發塞爆 CLI。
+2. **記憶體快取與失敗容錯**：
+   - 記憶體快取有效期（TTL）為 **180 秒（3 分鐘）**；僅在有已驗證連線時定期更新，並於 Client 通過 `hello` 驗證後主動推送一次目前快取或初始抓取結果。
+   - 若 CLI 未找到、執行失敗、逾時、JSON 解析失敗，或回傳頂層 `status != "SUCCESS"`：
+     - **不可崩潰**，不可清空既有的最後成功資料。
+     - 將 `ok` 設為 `false`、填入去敏後的簡短 `error` 訊息；若記憶體中已有上次成功資料，保留原本的 `groups` 與 `fetched_at` 並將 `stale` 設為 `true`，讓手機端顯示錯誤提示同時保留舊資料與資料時間。
+3. **資料解析與防呆規則**：
+   - 資料位於 CLI JSON 輸出的 `data["command"]["data"]["groups"]`。
+   - 每個群組包含 `name`、選填 `description` 與 `buckets` 陣列。
+   - 每個 bucket 包含 `id`、`name`、`window`、`remaining_fraction`（浮點數 clamp 至 `[0.0, 1.0]`，`remaining_percent` 為 `round(clamped * 100)`）、選填 `reset_time`（ISO 8601 UTC 字串）、選填 `description`。
+   - 當 `remaining_fraction == 1` 時，CLI 可能省略 `reset_time` 與 `description`；Server 必須以 `.get()` 防呆輸出 `null`，Client 應顯示「尚未使用／滿額」。
+   - **泛用渲染**：Server 與 Client 皆不可寫死特定 group 名稱或 bucket `id`（如 `gemini-weekly`、`gemini-5h`、`3p-weekly`、`3p-5h`），遇到未來新增的未知群組或 bucket 皆須自動依結構渲染。
+4. **去敏規定**：
+   - `error` 與所有回傳欄位嚴禁包含本機使用者路徑（如 `%USERPROFILE%` 底下的路徑）、`token` 或非必要的 CLI 原始除錯資訊。
+
+### 12.2 `agy_usage`（Server → Client）
+
+#### 成功範例
+
+```json
+{
+  "type": "agy_usage",
+  "ok": true,
+  "fetched_at": "2026-12-31T10:42:35Z",
+  "stale": false,
+  "error": null,
+  "cooldown_remaining_seconds": 0,
+  "groups": [
+    {
+      "name": "Gemini Models",
+      "description": "Models within this group: Gemini Neon, Gemini Carbon",
+      "buckets": [
+        {
+          "id": "gemini-weekly",
+          "name": "Weekly Limit Remaining",
+          "window": "weekly",
+          "remaining_fraction": 0.5649263,
+          "remaining_percent": 56,
+          "reset_time": "2027-01-04T17:21:43Z",
+          "description": "You have used some of your weekly limit, it will fully refresh in 4 days, 6 hours."
+        },
+        {
+          "id": "gemini-5h",
+          "name": "Five Hour Limit Remaining",
+          "window": "5h",
+          "remaining_fraction": 0.9019287,
+          "remaining_percent": 90,
+          "reset_time": "2026-12-31T14:50:08Z",
+          "description": "You have used some of your 5-hour limit, it will fully refresh in 4 hours, 7 minutes."
+        }
+      ]
+    },
+    {
+      "name": "Claude and GPT models",
+      "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+      "buckets": [
+        {
+          "id": "3p-weekly",
+          "name": "Weekly Limit Remaining",
+          "window": "weekly",
+          "remaining_fraction": 1.0,
+          "remaining_percent": 100,
+          "reset_time": null,
+          "description": null
+        },
+        {
+          "id": "3p-5h",
+          "name": "Five Hour Limit Remaining",
+          "window": "5h",
+          "remaining_fraction": 1.0,
+          "remaining_percent": 100,
+          "reset_time": null,
+          "description": null
+        }
+      ]
+    }
+  ]
+}
+```
+
+#### 失敗但保留上次成功快取範例
+
+```json
+{
+  "type": "agy_usage",
+  "ok": false,
+  "fetched_at": "2026-12-31T10:39:35Z",
+  "stale": true,
+  "error": "agy CLI timed out after 10s",
+  "cooldown_remaining_seconds": 28,
+  "groups": [
+    {
+      "name": "Gemini Models",
+      "description": "Models within this group: Gemini Neon, Gemini Carbon",
+      "buckets": [
+        {
+          "id": "gemini-weekly",
+          "name": "Weekly Limit Remaining",
+          "window": "weekly",
+          "remaining_fraction": 0.5649263,
+          "remaining_percent": 56,
+          "reset_time": "2027-01-04T17:21:43Z",
+          "description": "You have used some of your weekly limit, it will fully refresh in 4 days, 6 hours."
+        }
+      ]
+    }
+  ]
+}
+```
+
+| 欄位 | 型別 | 必填 | 說明 |
+|---|---|---|---|
+| `type` | string | 是 | 固定為 `"agy_usage"` |
+| `ok` | boolean | 是 | 最新一次查詢是否成功 |
+| `fetched_at` | string \| null | 是 | 目前 `groups` 內容所對應之**最後成功抓取時間**（ISO 8601 UTC，例如 `"2026-12-31T10:42:35Z"`）；若從未成功則為 `null` |
+| `stale` | boolean | 是 | 若本次失敗但保留上次成功 `groups` 時為 `true`；否則為 `false` |
+| `error` | string \| null | 否 | 失敗時的簡短去敏錯誤訊息；成功時為 `null` 或省略 |
+| `cooldown_remaining_seconds` | integer | 否 | 手動重整剩餘冷卻秒數（`0`–`30`），預設 `0` |
+| `groups` | array | 是 | 額度群組陣列（無資料時為 `[]`） |
+
+#### `groups[]` 與 `buckets[]` 欄位
+
+| 欄位 | 型別 | 必填 | 說明 |
+|---|---|---|---|
+| `groups[].name` | string | 是 | 群組顯示名稱 |
+| `groups[].description` | string \| null | 否 | 選填群組說明 |
+| `groups[].buckets` | array | 是 | 該群組之額度 bucket 清單 |
+| `buckets[].id` | string | 是 | bucket 識別碼（泛用字串，不可寫死） |
+| `buckets[].name` | string | 是 | bucket 顯示名稱 |
+| `buckets[].window` | string | 否 | 時間窗標記（如 `"weekly"`、`"5h"`，無則空字串） |
+| `buckets[].remaining_fraction` | number | 是 | 剩餘比例（已 clamp 至 `0.0`–`1.0`） |
+| `buckets[].remaining_percent` | integer | 是 | 剩餘百分比（`round(remaining_fraction * 100)`，範圍 `0`–`100`） |
+| `buckets[].reset_time` | string \| null | 否 | ISO 8601 UTC 重置時間；手機端轉換為相對倒數顯示；滿額或缺失時為 `null` |
+| `buckets[].description` | string \| null | 否 | 選填說明文字；滿額或缺失時為 `null` |
+
+### 12.3 手動重新整理：`refresh_agy_usage`（Client → Server）
+
+僅限已通過 `hello` token 驗證之連線可發送：
+
+```json
+{
+  "type": "refresh_agy_usage",
+  "request_id": "550e8400-e29b-41d4-a716-446655440099"
+}
+```
+
+| 欄位 | 型別 | 必填 | 說明 |
+|---|---|---|---|
+| `type` | string | 是 | 固定為 `"refresh_agy_usage"` |
+| `request_id` | string | 否 | 建議填入 UUID v4，用於對應 `agy_usage_refresh_result` |
+
+- Server 強制套用 **30 秒手動刷新冷卻**（獨立於 3 分鐘自動快取 TTL）。
+- 若仍在冷卻中，Server 不得執行 `agy` CLI，直接回傳 `agy_usage_refresh_result`（`ok: false`, `error_code: "COOLDOWN"`, `cooldown_remaining_seconds: <剩餘秒數>`）。
+- 若冷卻結束，Server 略過 3 分鐘快取於背景執行緒立即呼叫 `agy usage --json`，完成後廣播最新 `agy_usage` 給所有已驗證連線，並回覆 `agy_usage_refresh_result`。
+
+### 12.4 `agy_usage_refresh_result`（Server → Client）
+
+```json
+{
+  "type": "agy_usage_refresh_result",
+  "request_id": "550e8400-e29b-41d4-a716-446655440099",
+  "ok": true,
+  "cooldown_remaining_seconds": 30,
+  "message": "Usage refreshed"
+}
+```
+
+| 欄位 | 型別 | 必填 | 說明 |
+|---|---|---|---|
+| `type` | string | 是 | 固定為 `"agy_usage_refresh_result"` |
+| `request_id` | string | 是 | 原樣回傳對應 `refresh_agy_usage` 的 `request_id`（缺失時空字串） |
+| `ok` | boolean | 是 | 本次手動重整是否成功取得最新資料 |
+| `error_code` | string | 失敗時必填 | `"COOLDOWN"` 或 `"REFRESH_FAILED"` |
+| `cooldown_remaining_seconds` | integer | 是 | 剩餘冷卻秒數（`0`–`30`） |
+| `message` | string | 是 | 簡短去敏訊息 |
+
+---
+
+## 13. 安全規範（Security Rules）
 
 1. **僅限區網（LAN Only）**：WebSocket 服務採用明文 `ws://`，僅設計用於受信任的家庭／辦公室私人區域網路。**嚴禁設定路由器 Port Forwarding 將 Port 8765 暴露至公開網際網路。**
 2. **遠端存取方案**：日後若有跨網遠端控制需求，應透過 **Tailscale** 等點對點加密私人網路連線，不變更本協定格式。

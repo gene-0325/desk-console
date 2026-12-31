@@ -67,7 +67,7 @@ void main() {
         'type': 'hello',
         'token': 'test-pairing-token',
         'app_version': '0.1.0',
-        'protocol_version': '0.4',
+        'protocol_version': '0.7',
       });
 
       channel.serverSend(<String, Object?>{
@@ -212,6 +212,129 @@ void main() {
       expect(
         controller.theme,
         const ConsoleThemeConfig(style: 'dark_glass', accent: '#F472B6'),
+      );
+    });
+
+    test(
+        'never dispatches action for folder id and preserves/prunes child button states on buttons_updated',
+        () async {
+      var reqCounter = 0;
+      final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+      late FakeWebSocketChannel channel;
+
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        requestIdGenerator: () => 'folder-req-${++reqCounter}',
+        buttonFeedbackDuration: const Duration(seconds: 5),
+        channelFactory: (Uri _) {
+          channel = FakeWebSocketChannel();
+          return channel;
+        },
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize();
+      await _pumpEventQueue();
+
+      channel.serverSend(<String, Object?>{
+        'type': 'welcome',
+        'ok': true,
+        'server_version': '0.6.0',
+        'protocol_version': '0.6',
+        'buttons': <Map<String, Object?>>[
+          <String, Object?>{
+            'id': 'folder_work',
+            'kind': 'folder',
+            'label': '工作工具',
+            'icon': '📁',
+            'color': '#0F766E',
+            'children': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'editor',
+                'kind': 'action',
+                'label': 'VS Code',
+                'icon': '💻',
+                'color': '#007ACC',
+              },
+              <String, Object?>{
+                'id': 'terminal',
+                'kind': 'action',
+                'label': '終端機',
+                'icon': '⌨️',
+                'color': '#10B981',
+              },
+            ],
+          },
+        ],
+      });
+      await _pumpEventQueue();
+
+      final messageCountBeforeFolderCall = channel.sentJsonMessages.length;
+
+      // Attempting to trigger a folder ID must be blocked without sending action.
+      expect(controller.triggerAction('folder_work'), isFalse);
+      expect(channel.sentJsonMessages.length, messageCountBeforeFolderCall);
+
+      // Triggering child actions sends action_id and records feedback state.
+      expect(controller.triggerAction('editor'), isTrue);
+      expect(controller.triggerAction('terminal'), isTrue);
+      channel.serverSend(<String, Object?>{
+        'type': 'action_result',
+        'request_id': 'folder-req-1',
+        'action_id': 'editor',
+        'ok': true,
+        'message': 'Launched VS Code',
+      });
+      channel.serverSend(<String, Object?>{
+        'type': 'action_result',
+        'request_id': 'folder-req-2',
+        'action_id': 'terminal',
+        'ok': true,
+        'message': 'Launched 終端機',
+      });
+      await _pumpEventQueue();
+
+      expect(
+        controller.buttonStateFor('editor'),
+        ActionButtonVisualState.success,
+      );
+      expect(
+        controller.buttonStateFor('terminal'),
+        ActionButtonVisualState.success,
+      );
+
+      // buttons_updated keeps `editor` inside the folder but removes `terminal`.
+      channel.serverSend(<String, Object?>{
+        'type': 'buttons_updated',
+        'buttons': <Map<String, Object?>>[
+          <String, Object?>{
+            'id': 'folder_work',
+            'kind': 'folder',
+            'label': '工作工具 v2',
+            'icon': '📁',
+            'color': '#0F766E',
+            'children': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'editor',
+                'kind': 'action',
+                'label': 'VS Code',
+                'icon': '💻',
+                'color': '#007ACC',
+              },
+            ],
+          },
+        ],
+      });
+      await _pumpEventQueue();
+
+      // Surviving child retains its active state; removed child is pruned to idle.
+      expect(
+        controller.buttonStateFor('editor'),
+        ActionButtonVisualState.success,
+      );
+      expect(
+        controller.buttonStateFor('terminal'),
+        ActionButtonVisualState.idle,
       );
     });
 
@@ -709,6 +832,149 @@ void main() {
       expect(controller.aiSessions.first.agent, 'antigravity');
       expect(controller.aiSessions.last.quota?.usedPercent, 14.0);
       expect(controller.aiSessionsNote, 'Read-only local state');
+    });
+
+    test(
+        'handles agy_usage push, stale cache preservation, manual refresh_agy_usage, and cooldown countdown',
+        () async {
+      var reqCounter = 0;
+      final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+      late FakeWebSocketChannel channel;
+
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        requestIdGenerator: () => 'agy-req-${++reqCounter}',
+        agyRefreshTimeout: const Duration(milliseconds: 80),
+        agyCooldownTickInterval: const Duration(milliseconds: 25),
+        channelFactory: (Uri _) {
+          channel = FakeWebSocketChannel();
+          return channel;
+        },
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize();
+      await _pumpEventQueue();
+      channel.serverSend(<String, Object?>{
+        'type': 'welcome',
+        'ok': true,
+        'server_version': '0.5.0',
+        'protocol_version': '0.5',
+        'buttons': sampleButtons,
+      });
+      await _pumpEventQueue();
+
+      expect(controller.agyUsage, isNull);
+      expect(controller.isAgyUsageRefreshing, isFalse);
+      expect(controller.agyCooldownRemainingSeconds, 0);
+
+      // 1. Server pushes valid agy_usage snapshot.
+      channel.serverSend(<String, Object?>{
+        'type': 'agy_usage',
+        'ok': true,
+        'fetched_at': '2026-12-31T10:42:35Z',
+        'stale': false,
+        'error': null,
+        'cooldown_remaining_seconds': 0,
+        'groups': <Map<String, Object?>>[
+          <String, Object?>{
+            'name': 'Gemini Models',
+            'buckets': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'gemini-weekly',
+                'name': 'Weekly Limit Remaining',
+                'window': 'weekly',
+                'remaining_fraction': 0.56,
+                'remaining_percent': 56,
+                'reset_time': '2027-01-04T17:21:43Z',
+              },
+            ],
+          },
+        ],
+      });
+      await _pumpEventQueue();
+
+      expect(controller.agyUsage, isNotNull);
+      expect(controller.agyUsage!.ok, isTrue);
+      expect(controller.agyUsage!.groups, hasLength(1));
+
+      // 2. Stale error push without groups defensively preserves prior groups & fetchedAt.
+      channel.serverSend(<String, Object?>{
+        'type': 'agy_usage',
+        'ok': false,
+        'fetched_at': null,
+        'stale': true,
+        'error': 'agy CLI timed out after 10s',
+        'cooldown_remaining_seconds': 0,
+        'groups': const <Object?>[],
+      });
+      await _pumpEventQueue();
+
+      expect(controller.agyUsage!.ok, isFalse);
+      expect(controller.agyUsage!.stale, isTrue);
+      expect(controller.agyUsage!.error, 'agy CLI timed out after 10s');
+      expect(controller.agyUsage!.groups, hasLength(1));
+      expect(
+        controller.agyUsage!.fetchedAt,
+        DateTime.utc(2026, 12, 31, 10, 42, 35),
+      );
+
+      // 3. Manual refresh sends refresh_agy_usage with request_id & blocks duplicates in flight.
+      expect(controller.refreshAgyUsage(), isTrue);
+      expect(controller.isAgyUsageRefreshing, isTrue);
+      expect(controller.refreshAgyUsage(), isFalse);
+      expect(channel.sentJsonMessages.last, <String, Object?>{
+        'type': 'refresh_agy_usage',
+        'request_id': 'agy-req-1',
+      });
+
+      // 4. Server replies ok: true with cooldown_remaining_seconds: 3.
+      channel.serverSend(<String, Object?>{
+        'type': 'agy_usage_refresh_result',
+        'request_id': 'agy-req-1',
+        'ok': true,
+        'cooldown_remaining_seconds': 3,
+        'message': 'Usage refreshed',
+      });
+      await _pumpEventQueue();
+
+      expect(controller.isAgyUsageRefreshing, isFalse);
+      expect(controller.isAgyRefreshOnCooldown, isTrue);
+      expect(controller.agyCooldownRemainingSeconds, 3);
+      expect(controller.agyRefreshErrorMessage, isNull);
+      // Blocked during cooldown.
+      expect(controller.refreshAgyUsage(), isFalse);
+
+      // Wait for 3 cooldown ticks (3 * 25ms) -> cooldown clears back to 0.
+      await Future<void>.delayed(const Duration(milliseconds: 110));
+      expect(controller.agyCooldownRemainingSeconds, 0);
+      expect(controller.isAgyRefreshOnCooldown, isFalse);
+
+      // 5. Server replies COOLDOWN -> syncs remaining seconds & surfaces error message.
+      expect(controller.refreshAgyUsage(), isTrue);
+      channel.serverSend(<String, Object?>{
+        'type': 'agy_usage_refresh_result',
+        'request_id': 'agy-req-2',
+        'ok': false,
+        'error_code': ProtocolErrorCode.cooldown,
+        'cooldown_remaining_seconds': 2,
+        'message': 'Refresh on cooldown',
+      });
+      await _pumpEventQueue();
+
+      expect(controller.isAgyUsageRefreshing, isFalse);
+      expect(controller.agyCooldownRemainingSeconds, 2);
+      expect(controller.agyRefreshErrorMessage, 'Refresh on cooldown');
+
+      // Wait for cooldown to expire, then verify timeout clears loading state.
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(controller.agyCooldownRemainingSeconds, 0);
+      expect(controller.refreshAgyUsage(), isTrue);
+      expect(controller.isAgyUsageRefreshing, isTrue);
+
+      await Future<void>.delayed(const Duration(milliseconds: 110));
+      expect(controller.isAgyUsageRefreshing, isFalse);
+      expect(controller.agyRefreshErrorMessage, contains('逾時'));
     });
   });
 }

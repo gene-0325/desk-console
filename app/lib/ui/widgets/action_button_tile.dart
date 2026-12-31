@@ -1,9 +1,226 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:desk_console/models/connection_config.dart';
 import 'package:desk_console/models/protocol_messages.dart';
+import 'package:desk_console/services/icon_cache_service.dart';
 import 'package:desk_console/services/ws_client.dart';
 import 'package:desk_console/ui/widgets/glass_surface.dart';
 import 'package:desk_console/utils/color_utils.dart';
+
+/// Renders a Protocol v0.7 custom button icon image (`Image.memory`) when
+/// available, with ironclad fallback to the button's `icon` emoji (or default
+/// icon when emoji is empty) while loading, on HTTP/network failure, or on
+/// corrupt image bytes.
+class ConsoleButtonIcon extends StatefulWidget {
+  const ConsoleButtonIcon({
+    super.key,
+    required this.button,
+    required this.foregroundColor,
+    this.connectionConfig,
+    this.iconCacheService,
+    this.imageSize = 40.0,
+    this.borderRadius = 10.0,
+    this.emojiFontSize = 30.0,
+    this.fallbackIconSize = 28.0,
+    this.fallbackIconColor,
+    this.enabled = true,
+    this.enableTestKeys = true,
+  });
+
+  final ConsoleButton button;
+  final Color foregroundColor;
+  final ConnectionConfig? connectionConfig;
+  final IconCacheService? iconCacheService;
+  final double imageSize;
+  final double borderRadius;
+  final double emojiFontSize;
+  final double fallbackIconSize;
+  final Color? fallbackIconColor;
+  final bool enabled;
+  final bool enableTestKeys;
+
+  @override
+  State<ConsoleButtonIcon> createState() => _ConsoleButtonIconState();
+}
+
+class _ConsoleButtonIconState extends State<ConsoleButtonIcon> {
+  Uint8List? _imageBytes;
+  String? _activeFilename;
+  int _loadGeneration = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncIconBytes();
+  }
+
+  @override
+  void didUpdateWidget(covariant ConsoleButtonIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextFilename = widget.button.validIconImage;
+    final filenameChanged = nextFilename != _activeFilename;
+    final shouldRetryLoad = nextFilename != null &&
+        _imageBytes == null &&
+        (oldWidget.connectionConfig != widget.connectionConfig ||
+            oldWidget.iconCacheService != widget.iconCacheService);
+
+    if (filenameChanged || shouldRetryLoad) {
+      _syncIconBytes();
+    }
+  }
+
+  void _syncIconBytes() {
+    final safeFilename = widget.button.validIconImage;
+    final cache = widget.iconCacheService;
+    final config = widget.connectionConfig;
+
+    _activeFilename = safeFilename;
+    _loadGeneration += 1;
+    final generation = _loadGeneration;
+
+    if (safeFilename == null || cache == null) {
+      _imageBytes = null;
+      return;
+    }
+
+    // Layer 1: Synchronous memory lookup avoids any frame flicker on rebuilds.
+    final memBytes = cache.getFromMemory(safeFilename);
+    if (memBytes != null && memBytes.isNotEmpty) {
+      _imageBytes = memBytes;
+      return;
+    }
+
+    // Show emoji fallback smoothly while disk/network load is in progress.
+    _imageBytes = null;
+
+    cache
+        .getIconBytesForEndpoint(
+      safeFilename,
+      host: config?.normalizedHost ?? '',
+      port: config?.port ?? 0,
+      token: config?.normalizedToken ?? '',
+    )
+        .then((Uint8List? fetched) {
+      if (!mounted || generation != _loadGeneration) {
+        return;
+      }
+      if (fetched != null && fetched.isNotEmpty) {
+        setState(() {
+          _imageBytes = fetched;
+        });
+      }
+    });
+  }
+
+  Widget _buildFallback() {
+    final button = widget.button;
+    final hasEmoji = button.icon.trim().isNotEmpty;
+    if (hasEmoji) {
+      return Text(
+        button.icon,
+        key: widget.enableTestKeys
+            ? Key('action_tile_fallback_emoji_${button.id}')
+            : null,
+        style: TextStyle(
+          fontSize: widget.emojiFontSize,
+          color: widget.foregroundColor,
+          height: 1.08,
+        ),
+      );
+    }
+
+    if (button.isFolder) {
+      return Icon(
+        Icons.folder_rounded,
+        key: widget.enableTestKeys
+            ? Key('action_tile_fallback_icon_${button.id}')
+            : null,
+        size: widget.fallbackIconSize,
+        color: widget.fallbackIconColor ?? widget.foregroundColor,
+      );
+    }
+
+    if (button.validIconImage != null) {
+      return Icon(
+        Icons.apps_rounded,
+        key: widget.enableTestKeys
+            ? Key('action_tile_fallback_icon_${button.id}')
+            : null,
+        size: widget.fallbackIconSize,
+        color: widget.fallbackIconColor ?? widget.foregroundColor,
+      );
+    }
+
+    return const SizedBox.shrink();
+  }
+
+  Widget _buildCenteredFallback() {
+    return Center(
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: _buildFallback(),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bytes = _imageBytes;
+    if (bytes == null) {
+      return _buildFallback();
+    }
+
+    Widget imageWidget = SizedBox(
+      width: widget.imageSize,
+      height: widget.imageSize,
+      child: Image.memory(
+        bytes,
+        key: widget.enableTestKeys
+            ? Key('action_tile_icon_image_${widget.button.id}')
+            : null,
+        width: widget.imageSize,
+        height: widget.imageSize,
+        fit: BoxFit.contain,
+        gaplessPlayback: true,
+        filterQuality: FilterQuality.medium,
+        frameBuilder: (
+          BuildContext context,
+          Widget child,
+          int? frame,
+          bool wasSynchronouslyLoaded,
+        ) {
+          if (wasSynchronouslyLoaded || frame != null) {
+            return ClipRRect(
+              key: widget.enableTestKeys
+                  ? Key('action_tile_icon_image_frame_${widget.button.id}')
+                  : null,
+              borderRadius: BorderRadius.circular(widget.borderRadius),
+              child: Padding(
+                padding: const EdgeInsets.all(1.5),
+                child: child,
+              ),
+            );
+          }
+          return _buildCenteredFallback();
+        },
+        errorBuilder: (
+          BuildContext context,
+          Object error,
+          StackTrace? stackTrace,
+        ) {
+          return _buildCenteredFallback();
+        },
+      ),
+    );
+
+    if (!widget.enabled) {
+      imageWidget = Opacity(opacity: 0.55, child: imageWidget);
+    }
+
+    return imageWidget;
+  }
+}
 
 /// A frosted dark-glass quick-launch button tile inside the 4×3 console grid.
 ///
@@ -18,6 +235,8 @@ class ActionButtonTile extends StatefulWidget {
     required this.enabled,
     required this.onTap,
     this.accentColor = DarkGlassPalette.defaultAccent,
+    this.connectionConfig,
+    this.iconCacheService,
   });
 
   final ConsoleButton button;
@@ -25,6 +244,8 @@ class ActionButtonTile extends StatefulWidget {
   final bool enabled;
   final VoidCallback onTap;
   final Color accentColor;
+  final ConnectionConfig? connectionConfig;
+  final IconCacheService? iconCacheService;
 
   @override
   State<ActionButtonTile> createState() => _ActionButtonTileState();
@@ -59,7 +280,14 @@ class _ActionButtonTileState extends State<ActionButtonTile> {
     final button = widget.button;
     final visualState = widget.visualState;
     final enabled = widget.enabled;
-    final isLoading = visualState == ActionButtonVisualState.loading;
+    final isFolder = button.isFolder;
+    final folderChildCount = isFolder
+        ? button.children
+            .where((ConsoleButton child) => !child.isFolder)
+            .length
+            .clamp(0, ConsoleButton.maxFolderChildren)
+        : 0;
+    final isLoading = !isFolder && visualState == ActionButtonVisualState.loading;
     final isInteractive = enabled && !isLoading;
 
     final buttonColor = ColorUtils.parseHexColor(
@@ -231,17 +459,18 @@ class _ActionButtonTileState extends State<ActionButtonTile> {
                                 ),
                               ),
                             )
-                          else if (button.icon.isNotEmpty)
+                          else if (button.icon.isNotEmpty ||
+                              isFolder ||
+                              button.validIconImage != null)
                             Flexible(
                               child: FittedBox(
                                 fit: BoxFit.scaleDown,
-                                child: Text(
-                                  button.icon,
-                                  style: TextStyle(
-                                    fontSize: 30,
-                                    color: foreground,
-                                    height: 1.08,
-                                  ),
+                                child: ConsoleButtonIcon(
+                                  button: button,
+                                  foregroundColor: foreground,
+                                  connectionConfig: widget.connectionConfig,
+                                  iconCacheService: widget.iconCacheService,
+                                  enabled: enabled,
                                 ),
                               ),
                             ),
@@ -275,7 +504,86 @@ class _ActionButtonTileState extends State<ActionButtonTile> {
                       ),
                     ),
                   ),
-                  if (visualState == ActionButtonVisualState.success)
+                  if (isFolder) ...<Widget>[
+                    // Subtle top-left folder tab highlight for instant recognition.
+                    Positioned(
+                      top: 6,
+                      left: 10,
+                      child: IgnorePointer(
+                        child: Container(
+                          width: 22,
+                          height: 3.5,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: ColorUtils.withAlphaFactor(
+                              Color.lerp(buttonColor, Colors.white, 0.45) ??
+                                  buttonColor,
+                              enabled ? 0.85 : 0.35,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    // Top-right folder tag with child count badge.
+                    Positioned(
+                      top: 6,
+                      right: 6,
+                      child: IgnorePointer(
+                        child: Container(
+                          key: Key('folder_badge_${button.id}'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: Color.alphaBlend(
+                              ColorUtils.withAlphaFactor(
+                                buttonColor,
+                                enabled ? 0.28 : 0.14,
+                              ),
+                              ColorUtils.withAlphaFactor(
+                                DarkGlassPalette.bgTopLeft,
+                                0.72,
+                              ),
+                            ),
+                            border: Border.all(
+                              color: ColorUtils.withAlphaFactor(
+                                buttonColor,
+                                enabled ? 0.72 : 0.30,
+                              ),
+                              width: 0.9,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Icon(
+                                Icons.folder_rounded,
+                                size: 11,
+                                color: Color.lerp(
+                                      buttonColor,
+                                      Colors.white,
+                                      0.65,
+                                    ) ??
+                                    Colors.white,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                '$folderChildCount',
+                                style: TextStyle(
+                                  color: foreground,
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  height: 1.1,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ] else if (visualState == ActionButtonVisualState.success)
                     Positioned(
                       top: 6,
                       right: 6,
@@ -298,6 +606,165 @@ class _ActionButtonTileState extends State<ActionButtonTile> {
                       ),
                     ),
                 ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Fixed bottom-right 12th-slot ("上一頁") return tile inside a folder sub-grid.
+///
+/// Styled with zero-blur Dark Glassmorphism (`dark_glass`) to match
+/// [ActionButtonTile] while remaining visually distinct as navigation control.
+class FolderBackTile extends StatefulWidget {
+  const FolderBackTile({
+    super.key,
+    required this.onTap,
+    this.accentColor = DarkGlassPalette.defaultAccent,
+  });
+
+  final VoidCallback onTap;
+  final Color accentColor;
+
+  @override
+  State<FolderBackTile> createState() => _FolderBackTileState();
+}
+
+class _FolderBackTileState extends State<FolderBackTile> {
+  bool _isPressed = false;
+
+  void _setPressed(bool value) {
+    if (_isPressed != value) {
+      setState(() {
+        _isPressed = value;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = widget.accentColor;
+    final topSurface = Color.alphaBlend(
+      ColorUtils.withAlphaFactor(
+        Colors.white,
+        _isPressed ? 0.16 : 0.10,
+      ),
+      Color.alphaBlend(
+        ColorUtils.withAlphaFactor(accent, _isPressed ? 0.24 : 0.14),
+        ColorUtils.withAlphaFactor(DarkGlassPalette.surfaceElevated, 0.86),
+      ),
+    );
+    final bottomSurface = Color.alphaBlend(
+      ColorUtils.withAlphaFactor(accent, 0.08),
+      ColorUtils.withAlphaFactor(DarkGlassPalette.surfaceBase, 0.84),
+    );
+    final borderColor = Color.alphaBlend(
+      ColorUtils.withAlphaFactor(accent, _isPressed ? 0.88 : 0.52),
+      ColorUtils.withAlphaFactor(Colors.white, 0.18),
+    );
+
+    return Semantics(
+      button: true,
+      enabled: true,
+      label: '上一頁',
+      child: AnimatedScale(
+        scale: _isPressed ? 0.96 : 1.0,
+        duration: const Duration(milliseconds: 95),
+        curve: Curves.easeOutCubic,
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(16),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: widget.onTap,
+            onTapDown: (_) => _setPressed(true),
+            onTapUp: (_) => _setPressed(false),
+            onTapCancel: () => _setPressed(false),
+            splashColor: ColorUtils.withAlphaFactor(accent, 0.24),
+            highlightColor: ColorUtils.withAlphaFactor(Colors.white, 0.06),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 145),
+              curve: Curves.easeOut,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(16),
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: <Color>[topSurface, bottomSurface],
+                ),
+                border: Border.all(
+                  color: borderColor,
+                  width: _isPressed ? 1.5 : 1.1,
+                ),
+                boxShadow: <BoxShadow>[
+                  BoxShadow(
+                    color: ColorUtils.withAlphaFactor(Colors.black, 0.34),
+                    blurRadius: 10,
+                    offset: const Offset(0, 4),
+                  ),
+                  BoxShadow(
+                    color: ColorUtils.withAlphaFactor(
+                      accent,
+                      _isPressed ? 0.28 : 0.14,
+                    ),
+                    blurRadius: _isPressed ? 14 : 10,
+                    spreadRadius: -2,
+                  ),
+                ],
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                child: Center(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Flexible(
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Icon(
+                            Icons.arrow_back_rounded,
+                            size: 28,
+                            color: Color.lerp(accent, Colors.white, 0.45) ??
+                                Colors.white,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Flexible(
+                        child: Text(
+                          '上一頁',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: const Color(0xFFF8FAFC),
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: 0.2,
+                            height: 1.15,
+                            shadows: <Shadow>[
+                              Shadow(
+                                color: ColorUtils.withAlphaFactor(
+                                  Colors.black,
+                                  0.55,
+                                ),
+                                blurRadius: 4,
+                                offset: const Offset(0, 1),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
           ),

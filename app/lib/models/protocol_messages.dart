@@ -2,21 +2,24 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
-/// Protocol constants aligned with `shared/protocol.md` (Protocol v0.4).
+/// Protocol constants aligned with `shared/protocol.md` (Protocol v0.7).
 abstract final class ProtocolConstants {
   static const String appVersion = '0.1.0';
-  static const String protocolVersion = '0.4';
+  static const String protocolVersion = '0.7';
   static const int closeCodeNormal = 1000;
   static const int closeCodeUnauthorized = 4001;
 }
 
-/// Standard `action_result.error_code` values from `shared/protocol.md`.
+/// Standard `action_result.error_code` and `agy_usage_refresh_result.error_code`
+/// values from `shared/protocol.md`.
 abstract final class ProtocolErrorCode {
   static const String unknownAction = 'UNKNOWN_ACTION';
   static const String invalidMessage = 'INVALID_MESSAGE';
   static const String executionFailed = 'EXECUTION_FAILED';
   static const String invalidTarget = 'INVALID_TARGET';
   static const String unauthorized = 'UNAUTHORIZED';
+  static const String cooldown = 'COOLDOWN';
+  static const String refreshFailed = 'REFRESH_FAILED';
 }
 
 /// Immutable console theme metadata exchanged in `welcome` and `buttons_updated`
@@ -420,6 +423,416 @@ class AiSessionsMessage extends ProtocolMessage {
   }
 }
 
+/// Single quota bucket inside an `agy_usage` group (Protocol v0.5, §12.2).
+///
+/// Generic by design: never hardcodes bucket IDs or window names.
+@immutable
+class AgyUsageBucket {
+  const AgyUsageBucket({
+    required this.id,
+    required this.name,
+    this.window = '',
+    required this.remainingFraction,
+    required this.remainingPercent,
+    this.resetTime,
+    this.description,
+  });
+
+  final String id;
+  final String name;
+  final String window;
+  final double remainingFraction;
+  final int remainingPercent;
+  final DateTime? resetTime;
+  final String? description;
+
+  /// True when quota is full (`>= 1.0`) and no reset timer has started.
+  bool get isFullUnused => remainingFraction >= 1.0 && resetTime == null;
+
+  static AgyUsageBucket? tryFromJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) {
+      return null;
+    }
+    final id = _asNonEmptyString(raw['id'])?.trim();
+    final rawName = _asString(raw['name'])?.trim();
+    if (id == null || id.isEmpty || rawName == null) {
+      return null;
+    }
+    final name = rawName.isNotEmpty ? rawName : id;
+
+    final rawFraction = _asDouble(raw['remaining_fraction']);
+    if (rawFraction == null) {
+      return null;
+    }
+    final clampedFraction = rawFraction.clamp(0.0, 1.0).toDouble();
+
+    final rawPercentDouble = _asDouble(raw['remaining_percent']);
+    final remainingPercent = rawPercentDouble != null
+        ? rawPercentDouble.round().clamp(0, 100)
+        : (clampedFraction * 100).round();
+
+    final window = _asString(raw['window'])?.trim() ?? '';
+    final resetTime = _parseDateTimeUtc(raw['reset_time']);
+    final rawDescription = _asString(raw['description'])?.trim();
+    final description =
+        (rawDescription != null && rawDescription.isNotEmpty)
+            ? rawDescription
+            : null;
+
+    return AgyUsageBucket(
+      id: id,
+      name: name,
+      window: window,
+      remainingFraction: clampedFraction,
+      remainingPercent: remainingPercent,
+      resetTime: resetTime,
+      description: description,
+    );
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'id': id,
+        'name': name,
+        'window': window,
+        'remaining_fraction': remainingFraction,
+        'remaining_percent': remainingPercent,
+        'reset_time': resetTime?.toUtc().toIso8601String(),
+        'description': description,
+      };
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is AgyUsageBucket &&
+        other.id == id &&
+        other.name == name &&
+        other.window == window &&
+        other.remainingFraction == remainingFraction &&
+        other.remainingPercent == remainingPercent &&
+        other.resetTime == resetTime &&
+        other.description == description;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        id,
+        name,
+        window,
+        remainingFraction,
+        remainingPercent,
+        resetTime,
+        description,
+      );
+
+  @override
+  String toString() =>
+      'AgyUsageBucket(id: $id, name: $name, window: $window, '
+      'remainingPercent: $remainingPercent%, resetTime: $resetTime)';
+}
+
+/// Model quota group inside `agy_usage` (Protocol v0.5, §12.2).
+///
+/// Generic by design: never hardcodes group names.
+@immutable
+class AgyUsageGroup {
+  const AgyUsageGroup({
+    required this.name,
+    this.description,
+    required this.buckets,
+  });
+
+  final String name;
+  final String? description;
+  final List<AgyUsageBucket> buckets;
+
+  static AgyUsageGroup? tryFromJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) {
+      return null;
+    }
+    final name = _asNonEmptyString(raw['name'])?.trim();
+    if (name == null || name.isEmpty) {
+      return null;
+    }
+    final rawBuckets = raw['buckets'];
+    if (rawBuckets is! List) {
+      return null;
+    }
+    final parsedBuckets = <AgyUsageBucket>[];
+    for (final item in rawBuckets) {
+      final bucket = AgyUsageBucket.tryFromJson(item);
+      if (bucket != null) {
+        parsedBuckets.add(bucket);
+      }
+    }
+    final rawDescription = _asString(raw['description'])?.trim();
+    final description =
+        (rawDescription != null && rawDescription.isNotEmpty)
+            ? rawDescription
+            : null;
+
+    return AgyUsageGroup(
+      name: name,
+      description: description,
+      buckets: List<AgyUsageBucket>.unmodifiable(parsedBuckets),
+    );
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'name': name,
+        if (description != null) 'description': description,
+        'buckets': buckets
+            .map((AgyUsageBucket b) => b.toJson())
+            .toList(growable: false),
+      };
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is AgyUsageGroup &&
+        other.name == name &&
+        other.description == description &&
+        listEquals(other.buckets, buckets);
+  }
+
+  @override
+  int get hashCode => Object.hash(name, description, Object.hashAll(buckets));
+
+  @override
+  String toString() =>
+      'AgyUsageGroup(name: $name, buckets: ${buckets.length})';
+}
+
+/// Server -> Client Antigravity quota snapshot (`type: "agy_usage"`, v0.5 §12.2).
+@immutable
+class AgyUsageMessage extends ProtocolMessage {
+  const AgyUsageMessage({
+    required this.ok,
+    this.fetchedAt,
+    required this.stale,
+    this.error,
+    this.cooldownRemainingSeconds = 0,
+    required this.groups,
+  });
+
+  final bool ok;
+  final DateTime? fetchedAt;
+  final bool stale;
+  final String? error;
+  final int cooldownRemainingSeconds;
+  final List<AgyUsageGroup> groups;
+
+  @override
+  String get type => 'agy_usage';
+
+  AgyUsageMessage copyWith({
+    bool? ok,
+    DateTime? fetchedAt,
+    bool clearFetchedAt = false,
+    bool? stale,
+    String? error,
+    bool clearError = false,
+    int? cooldownRemainingSeconds,
+    List<AgyUsageGroup>? groups,
+  }) {
+    return AgyUsageMessage(
+      ok: ok ?? this.ok,
+      fetchedAt: clearFetchedAt ? null : (fetchedAt ?? this.fetchedAt),
+      stale: stale ?? this.stale,
+      error: clearError ? null : (error ?? this.error),
+      cooldownRemainingSeconds:
+          cooldownRemainingSeconds ?? this.cooldownRemainingSeconds,
+      groups: groups != null
+          ? List<AgyUsageGroup>.unmodifiable(groups)
+          : this.groups,
+    );
+  }
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': type,
+        'ok': ok,
+        'fetched_at': fetchedAt?.toUtc().toIso8601String(),
+        'stale': stale,
+        'error': error,
+        'cooldown_remaining_seconds': cooldownRemainingSeconds,
+        'groups': groups
+            .map((AgyUsageGroup g) => g.toJson())
+            .toList(growable: false),
+      };
+
+  static AgyUsageMessage? tryFromJson(Map<String, Object?> json) {
+    final ok = json['ok'];
+    if (ok is! bool) {
+      return null;
+    }
+
+    final rawGroups = json['groups'];
+    final parsedGroups = <AgyUsageGroup>[];
+    if (rawGroups is List) {
+      for (final item in rawGroups) {
+        final group = AgyUsageGroup.tryFromJson(item);
+        if (group != null) {
+          parsedGroups.add(group);
+        }
+      }
+    } else if (rawGroups != null) {
+      return null;
+    }
+
+    final stale = json['stale'] is bool ? json['stale']! as bool : false;
+    final fetchedAt = _parseDateTimeUtc(json['fetched_at']);
+    final rawError = _asString(json['error'])?.trim();
+    final error = (rawError != null && rawError.isNotEmpty) ? rawError : null;
+    final rawCooldown = _asInt(json['cooldown_remaining_seconds']) ?? 0;
+    final cooldownRemainingSeconds = rawCooldown < 0 ? 0 : rawCooldown;
+
+    return AgyUsageMessage(
+      ok: ok,
+      fetchedAt: fetchedAt,
+      stale: stale,
+      error: error,
+      cooldownRemainingSeconds: cooldownRemainingSeconds,
+      groups: List<AgyUsageGroup>.unmodifiable(parsedGroups),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is AgyUsageMessage &&
+        other.ok == ok &&
+        other.fetchedAt == fetchedAt &&
+        other.stale == stale &&
+        other.error == error &&
+        other.cooldownRemainingSeconds == cooldownRemainingSeconds &&
+        listEquals(other.groups, groups);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        ok,
+        fetchedAt,
+        stale,
+        error,
+        cooldownRemainingSeconds,
+        Object.hashAll(groups),
+      );
+
+  @override
+  String toString() =>
+      'AgyUsageMessage(ok: $ok, stale: $stale, fetchedAt: $fetchedAt, '
+      'cooldown: $cooldownRemainingSeconds, groups: ${groups.length})';
+}
+
+/// Client -> Server manual Antigravity quota refresh request
+/// (`type: "refresh_agy_usage"`, v0.5 §12.3).
+@immutable
+class RefreshAgyUsageMessage extends ProtocolMessage {
+  const RefreshAgyUsageMessage({
+    required this.requestId,
+  });
+
+  final String requestId;
+
+  @override
+  String get type => 'refresh_agy_usage';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': type,
+        if (requestId.isNotEmpty) 'request_id': requestId,
+      };
+
+  static RefreshAgyUsageMessage tryFromJson(Map<String, Object?> json) {
+    final requestId = _asString(json['request_id']) ?? '';
+    return RefreshAgyUsageMessage(requestId: requestId);
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is RefreshAgyUsageMessage && other.requestId == requestId;
+  }
+
+  @override
+  int get hashCode => requestId.hashCode;
+}
+
+/// Server -> Client manual Antigravity quota refresh acknowledgement
+/// (`type: "agy_usage_refresh_result"`, v0.5 §12.4).
+@immutable
+class AgyUsageRefreshResultMessage extends ProtocolMessage {
+  const AgyUsageRefreshResultMessage({
+    required this.requestId,
+    required this.ok,
+    required this.cooldownRemainingSeconds,
+    required this.message,
+    this.errorCode,
+  });
+
+  final String requestId;
+  final bool ok;
+  final String? errorCode;
+  final int cooldownRemainingSeconds;
+  final String message;
+
+  @override
+  String get type => 'agy_usage_refresh_result';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': type,
+        'request_id': requestId,
+        'ok': ok,
+        if (errorCode != null) 'error_code': errorCode,
+        'cooldown_remaining_seconds': cooldownRemainingSeconds,
+        'message': message,
+      };
+
+  static AgyUsageRefreshResultMessage? tryFromJson(Map<String, Object?> json) {
+    final ok = json['ok'];
+    if (ok is! bool) {
+      return null;
+    }
+    final requestId = _asString(json['request_id']) ?? '';
+    final rawErrorCode = _asString(json['error_code'])?.trim();
+    final errorCode = (rawErrorCode != null && rawErrorCode.isNotEmpty)
+        ? rawErrorCode
+        : null;
+    final rawCooldown = _asInt(json['cooldown_remaining_seconds']) ?? 0;
+    final cooldownRemainingSeconds = rawCooldown < 0 ? 0 : rawCooldown;
+    final message = _asString(json['message']) ?? '';
+
+    return AgyUsageRefreshResultMessage(
+      requestId: requestId,
+      ok: ok,
+      errorCode: errorCode,
+      cooldownRemainingSeconds: cooldownRemainingSeconds,
+      message: message,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is AgyUsageRefreshResultMessage &&
+        other.requestId == requestId &&
+        other.ok == ok &&
+        other.errorCode == errorCode &&
+        other.cooldownRemainingSeconds == cooldownRemainingSeconds &&
+        other.message == message;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        requestId,
+        ok,
+        errorCode,
+        cooldownRemainingSeconds,
+        message,
+      );
+}
+
 /// Base class for all typed protocol messages exchanged over WebSocket JSON.
 @immutable
 sealed class ProtocolMessage {
@@ -548,64 +961,149 @@ class SystemMetrics extends ProtocolMessage {
       );
 }
 
-/// Display-only metadata for a quick-launch button received via `welcome`
-/// or `buttons_updated`.
+/// Display-only metadata for a quick-launch button or button folder received
+/// via `welcome` or `buttons_updated` (Protocol v0.7).
 @immutable
 class ConsoleButton {
   const ConsoleButton({
     required this.id,
+    this.kind = kindAction,
     required this.label,
     required this.icon,
+    this.iconImage,
     required this.color,
+    this.children = const <ConsoleButton>[],
   });
 
+  static const String kindAction = 'action';
+  static const String kindFolder = 'folder';
+  static const int maxFolderChildren = 11;
+
+  /// Strict Protocol v0.7 filename pattern (`shared/protocol.md` §4.4 & §9.6).
+  static final RegExp iconImagePattern =
+      RegExp(r'^icon_[a-f0-9]{16}\.(png|jpg|webp)$');
+
   final String id;
+  final String kind;
   final String label;
   final String icon;
+  final String? iconImage;
   final String color;
+  final List<ConsoleButton> children;
 
-  static ConsoleButton? tryFromJson(Object? raw) {
+  bool get isFolder => kind == kindFolder;
+  bool get isAction => !isFolder;
+
+  /// Returns the validated `icon_image` filename, or `null` if unset/invalid.
+  String? get validIconImage => normalizeIconImage(iconImage);
+
+  /// Normalizes and defensively validates an optional `icon_image` filename.
+  ///
+  /// Empty/whitespace strings, non-strings, path traversal attempts (`../`),
+  /// slashes, or unexpected extensions are normalized to `null`.
+  static String? normalizeIconImage(Object? raw) {
+    if (raw is! String) {
+      return null;
+    }
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || !iconImagePattern.hasMatch(trimmed)) {
+      return null;
+    }
+    return trimmed;
+  }
+
+  static ConsoleButton? tryFromJson(
+    Object? raw, {
+    bool allowFolder = true,
+  }) {
     if (raw is! Map<Object?, Object?>) {
       return null;
     }
     final id = _asNonEmptyString(raw['id']);
     final label = _asString(raw['label']);
-    if (id == null || label == null) {
+    if (id == null || id.trim().isEmpty || label == null) {
       return null;
     }
+
+    final rawKind = _asString(raw['kind'])?.trim().toLowerCase();
+    final String kind;
+    if (rawKind == null || rawKind.isEmpty || rawKind == kindAction) {
+      kind = kindAction;
+    } else if (rawKind == kindFolder) {
+      if (!allowFolder) {
+        // Strictly enforce 1-level folder depth: filter out nested folders.
+        return null;
+      }
+      kind = kindFolder;
+    } else {
+      // Forward-compatibility: ignore unrecognized future button kinds safely.
+      return null;
+    }
+
     final icon = _asString(raw['icon']) ?? '';
+    final iconImage = normalizeIconImage(raw['icon_image']);
     final color = _asString(raw['color']) ?? '#2563EB';
+    final children = kind == kindFolder
+        ? _parseButtonList(raw['children'], allowFolder: false)
+        : const <ConsoleButton>[];
+
     return ConsoleButton(
       id: id,
+      kind: kind,
       label: label,
       icon: icon,
+      iconImage: iconImage,
       color: color,
+      children: children,
     );
   }
 
-  Map<String, Object?> toJson() => <String, Object?>{
-        'id': id,
-        'label': label,
-        'icon': icon,
-        'color': color,
-      };
+  Map<String, Object?> toJson() {
+    final safeIconImage = validIconImage;
+    return <String, Object?>{
+      'id': id,
+      'kind': kind,
+      'label': label,
+      'icon': icon,
+      if (safeIconImage != null) 'icon_image': safeIconImage,
+      'color': color,
+      if (isFolder)
+        'children': children
+            .where((ConsoleButton child) => !child.isFolder)
+            .map((ConsoleButton child) => child.toJson())
+            .toList(growable: false),
+    };
+  }
 
   @override
   bool operator ==(Object other) {
     if (identical(this, other)) return true;
     return other is ConsoleButton &&
         other.id == id &&
+        other.kind == kind &&
         other.label == label &&
         other.icon == icon &&
-        other.color == color;
+        other.iconImage == iconImage &&
+        other.color == color &&
+        listEquals(other.children, children);
   }
 
   @override
-  int get hashCode => Object.hash(id, label, icon, color);
+  int get hashCode => Object.hash(
+        id,
+        kind,
+        label,
+        icon,
+        iconImage,
+        color,
+        Object.hashAll(children),
+      );
 
   @override
   String toString() =>
-      'ConsoleButton(id: $id, label: $label, icon: $icon, color: $color)';
+      'ConsoleButton(id: $id, kind: $kind, label: $label, icon: $icon, '
+      '${iconImage != null ? 'iconImage: $iconImage, ' : ''}'
+      'color: $color${isFolder ? ', children: ${children.length}' : ''})';
 }
 
 /// Client -> Server authentication handshake message (`type: "hello"`).
@@ -925,6 +1423,10 @@ abstract final class ProtocolParser {
       'buttons_updated' => ButtonsUpdatedMessage.tryFromJson(map),
       'metrics' => SystemMetrics.tryFromJson(map),
       'ai_sessions' => AiSessionsMessage.tryFromJson(map),
+      'agy_usage' => AgyUsageMessage.tryFromJson(map),
+      'refresh_agy_usage' => RefreshAgyUsageMessage.tryFromJson(map),
+      'agy_usage_refresh_result' =>
+        AgyUsageRefreshResultMessage.tryFromJson(map),
       'action' => ActionMessage.tryFromJson(map),
       'action_result' => ActionResultMessage.tryFromJson(map),
       'ping' => PingMessage.tryFromJson(map),
@@ -937,11 +1439,17 @@ abstract final class ProtocolParser {
   }
 }
 
-List<ConsoleButton> _parseButtonList(Object? rawButtons) {
+List<ConsoleButton> _parseButtonList(
+  Object? rawButtons, {
+  bool allowFolder = true,
+}) {
   final parsedButtons = <ConsoleButton>[];
   if (rawButtons is List) {
     for (final item in rawButtons) {
-      final button = ConsoleButton.tryFromJson(item);
+      final button = ConsoleButton.tryFromJson(
+        item,
+        allowFolder: allowFolder,
+      );
       if (button != null) {
         parsedButtons.add(button);
       }

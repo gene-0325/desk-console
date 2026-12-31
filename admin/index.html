@@ -63,10 +63,34 @@
       <section class="panel preview-panel" aria-label="手機畫面預覽">
         <div class="panel-header">
           <div>
-            <h2>手機預覽（4×3 橫放）</h2>
-            <p class="panel-hint">點擊格子編輯或新增；拖曳按鈕可調整順序</p>
+            <h2 id="previewTitle">手機預覽（4×3 橫放）</h2>
+            <p id="previewHint" class="panel-hint">點擊格子編輯或新增；拖曳卡片可調整順序，點擊資料夾「進入」管理子按鈕</p>
           </div>
           <span id="slotCounter" class="counter-chip">0 / 12 格</span>
+        </div>
+
+        <!-- Top-level Preview Toolbar -->
+        <div id="topLevelToolbar" class="preview-toolbar">
+          <div class="toolbar-actions">
+            <button id="addActionBtn" type="button" class="btn btn-primary btn-sm">＋ 新增按鈕</button>
+            <button id="addFolderBtn" type="button" class="btn btn-secondary btn-sm">📁 新增資料夾</button>
+          </div>
+          <span class="toolbar-tip">雙擊資料夾卡片或點「進入」編輯子按鈕</span>
+        </div>
+
+        <!-- Folder Sub-grid Breadcrumb & Toolbar -->
+        <div id="folderToolbar" class="folder-toolbar hidden">
+          <nav class="folder-breadcrumb" aria-label="資料夾路徑">
+            <button id="breadcrumbRootBtn" type="button" class="breadcrumb-link">主頁面</button>
+            <span class="breadcrumb-sep" aria-hidden="true">/</span>
+            <span id="breadcrumbFolderName" class="breadcrumb-current">📁 資料夾</span>
+          </nav>
+          <div class="folder-toolbar-actions">
+            <button id="backToRootBtn" type="button" class="btn btn-secondary btn-sm">← 返回頂層</button>
+            <button id="editActiveFolderBtn" type="button" class="btn btn-ghost btn-sm">⚙️ 編輯此資料夾屬性</button>
+            <button id="addChildBtn" type="button" class="btn btn-primary btn-sm">＋ 新增子按鈕</button>
+            <span id="folderLimitBadge" class="limit-pill hidden">已達上限 11/11</span>
+          </div>
         </div>
 
         <div class="phone-stage">
@@ -74,11 +98,11 @@
             <div class="phone-statusbar">
               <div class="phone-status-left">
                 <span class="phone-live-dot" aria-hidden="true"></span>
-                <span>DeskConsole</span>
+                <span id="phoneStatusTitle">DeskConsole</span>
               </div>
               <div class="phone-status-right">
                 <span id="previewThemeTag" class="phone-theme-tag">Dark Glass</span>
-                <span>4×3</span>
+                <span id="phoneGridTag">4×3</span>
               </div>
             </div>
 
@@ -87,7 +111,7 @@
         </div>
 
         <div class="preview-footer">
-          <span class="preview-note">僅限本機（localhost）編輯，儲存後自動備份設定並即時推播至已連線手機。</span>
+          <span id="previewFooterNote" class="preview-note">僅限本機（localhost）編輯，儲存後自動備份設定並即時推播至已連線手機。</span>
         </div>
       </section>
 
@@ -107,19 +131,22 @@
         <!-- Empty Inspector State -->
         <div id="inspectorEmpty" class="inspector-empty">
           <div class="empty-glyph" aria-hidden="true">✨</div>
-          <h3>尚未選取按鈕</h3>
-          <p>點擊左側預覽中的任一按鈕以修改名稱、圖示、顏色與動作，或點擊空格「＋ 新增按鈕」建立新的快捷按鈕。</p>
-          <button id="emptyAddBtn" type="button" class="btn btn-primary">＋ 新增按鈕</button>
+          <h3 id="inspectorEmptyTitle">尚未選取按鈕</h3>
+          <p id="inspectorEmptyDesc">點擊左側預覽中的任一按鈕或資料夾以修改設定，或直接新增按鈕／資料夾。</p>
+          <div class="inspector-empty-actions">
+            <button id="emptyAddBtn" type="button" class="btn btn-primary">＋ 新增按鈕</button>
+            <button id="emptyAddFolderBtn" type="button" class="btn btn-secondary">📁 新增資料夾</button>
+          </div>
         </div>
 
         <!-- Active Inspector Form -->
         <form id="inspectorForm" class="inspector-form hidden" novalidate>
           <div class="form-row two-col">
             <div class="field">
-              <label for="btnIdInput">按鈕 ID <span class="req">*</span></label>
+              <label id="btnIdLabel" for="btnIdInput">按鈕 ID <span class="req">*</span></label>
               <input id="btnIdInput" type="text" class="input" placeholder="例如：browser" autocomplete="off" spellcheck="false" />
               <small id="btnIdError" class="field-error hidden"></small>
-              <small class="field-help">唯一識別碼，手機端只傳送此 ID</small>
+              <small id="btnIdHelp" class="field-help">全域唯一識別碼，手機端只傳送此 ID</small>
             </div>
 
             <div class="field">
@@ -138,11 +165,35 @@
               <div id="iconPreviewBox" class="icon-preview-box" aria-hidden="true">🌐</div>
               <input id="btnIconInput" type="text" class="input" placeholder="輸入或從下方點選 Emoji" maxlength="16" />
             </div>
+            <small class="field-help">未設定自訂圖片，或圖片缺失／載入失敗時，將自動顯示此 Emoji</small>
             <div id="emojiPicker" class="emoji-picker" role="listbox" aria-label="常用 Emoji 選擇器"></div>
           </div>
 
+          <div id="iconImageSection" class="field">
+            <label>自訂圖片 Icon（選填）</label>
+            <div class="icon-image-card">
+              <div id="iconImagePreviewBox" class="icon-image-preview" aria-label="自訂圖片預覽">🌐</div>
+              <div class="icon-image-body">
+                <div id="iconImageMeta" class="icon-image-meta">目前使用 Emoji 圖示</div>
+                <div id="iconImageFallbackHint" class="icon-image-fallback-hint hidden" role="status"></div>
+                <div class="icon-image-actions">
+                  <input
+                    id="iconImageFileInput"
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+                    class="hidden"
+                  />
+                  <button id="uploadIconBtn" type="button" class="btn btn-secondary btn-sm">📤 上傳圖片</button>
+                  <button id="removeIconImageBtn" type="button" class="btn btn-ghost btn-sm" disabled>移除圖片（改回 Emoji）</button>
+                </div>
+              </div>
+            </div>
+            <small id="iconImageError" class="field-error hidden" role="alert"></small>
+            <small class="field-help">支援 PNG、JPG、WebP（大小上限 512 KB，像素上限 1024×1024）。頂層按鈕、資料夾與子按鈕皆可設定。</small>
+          </div>
+
           <div class="field">
-            <label for="btnColorPicker">按鈕底色</label>
+            <label id="btnColorLabel" for="btnColorPicker">按鈕底色</label>
             <div class="color-controls">
               <input id="btnColorPicker" type="color" class="color-picker" value="#2563EB" aria-label="按鈕底色選擇器" />
               <input id="btnColorHex" type="text" class="input hex-input" value="#2563EB" maxlength="7" spellcheck="false" aria-label="按鈕底色色碼" />
@@ -150,29 +201,45 @@
             </div>
           </div>
 
-          <div class="field">
-            <label>動作類型 <span class="req">*</span></label>
-            <div id="actionTypeGroup" class="segmented-control" role="radiogroup" aria-label="動作類型">
-              <button type="button" class="seg-btn" data-type="launch" role="radio" aria-checked="false">🚀 啟動程式</button>
-              <button type="button" class="seg-btn" data-type="url" role="radio" aria-checked="false">🌐 開啟網頁</button>
-              <button type="button" class="seg-btn" data-type="folder" role="radio" aria-checked="false">📁 開啟資料夾</button>
+          <!-- Folder-only Summary & Entry Box -->
+          <div id="folderInspectorBox" class="folder-inspector-box hidden">
+            <div class="folder-inspector-head">
+              <div>
+                <div class="folder-inspector-title">資料夾內容</div>
+                <div id="folderChildCountText" class="folder-inspector-sub">目前包含 0 / 11 顆子按鈕</div>
+              </div>
+              <button id="enterFolderFromInspectorBtn" type="button" class="btn btn-primary btn-sm">📂 進入編輯子按鈕</button>
             </div>
+            <div id="folderChildPreviewList" class="folder-child-chips"></div>
+            <small class="field-help">資料夾僅用於版面分組（深度限一層，最多 11 顆子按鈕，第 12 格固定為「上一頁」返回鍵）。</small>
           </div>
 
-          <div class="field">
-            <label id="targetLabel" for="btnTargetInput">目標路徑或網址 <span class="req">*</span></label>
-            <div class="target-input-row">
-              <input id="btnTargetInput" type="text" class="input" placeholder="輸入路徑或網址" autocomplete="off" spellcheck="false" />
-              <button id="browseBtn" type="button" class="btn btn-secondary">瀏覽本機…</button>
+          <!-- Action-only Fields (hidden when editing a folder) -->
+          <div id="actionOnlyFields" class="action-only-fields">
+            <div class="field">
+              <label>動作類型 <span class="req">*</span></label>
+              <div id="actionTypeGroup" class="segmented-control" role="radiogroup" aria-label="動作類型">
+                <button type="button" class="seg-btn" data-type="launch" role="radio" aria-checked="false">🚀 啟動程式</button>
+                <button type="button" class="seg-btn" data-type="url" role="radio" aria-checked="false">🌐 開啟網頁</button>
+                <button type="button" class="seg-btn" data-type="folder" role="radio" aria-checked="false">📁 開啟資料夾</button>
+              </div>
             </div>
-            <small id="btnTargetError" class="field-error hidden"></small>
-            <small id="targetHelpText" class="field-help">可直接貼上本機完整路徑，或點擊「瀏覽本機…」挑選。</small>
-          </div>
 
-          <div id="launchArgsField" class="field hidden">
-            <label for="btnArgsInput">命令列參數（選填，僅 launch 適用）</label>
-            <textarea id="btnArgsInput" class="input textarea-input" rows="3" placeholder="每行輸入一個參數，例如：&#10;--new-window&#10;--incognito" spellcheck="false"></textarea>
-            <small class="field-help">每行一個參數，將轉為字串陣列（string[]）安全傳遞，不經過 shell 解析。</small>
+            <div class="field">
+              <label id="targetLabel" for="btnTargetInput">目標路徑或網址 <span class="req">*</span></label>
+              <div class="target-input-row">
+                <input id="btnTargetInput" type="text" class="input" placeholder="輸入路徑或網址" autocomplete="off" spellcheck="false" />
+                <button id="browseBtn" type="button" class="btn btn-secondary">瀏覽本機…</button>
+              </div>
+              <small id="btnTargetError" class="field-error hidden"></small>
+              <small id="targetHelpText" class="field-help">可直接貼上本機完整路徑，或點擊「瀏覽本機…」挑選。</small>
+            </div>
+
+            <div id="launchArgsField" class="field hidden">
+              <label for="btnArgsInput">命令列參數（選填，僅 launch 適用）</label>
+              <textarea id="btnArgsInput" class="input textarea-input" rows="3" placeholder="每行輸入一個參數，例如：&#10;--new-window&#10;--incognito" spellcheck="false"></textarea>
+              <small class="field-help">每行一個參數，將轉為字串陣列（string[]）安全傳遞，不經過 shell 解析。</small>
+            </div>
           </div>
 
           <div class="inspector-footer">

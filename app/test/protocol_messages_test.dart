@@ -11,14 +11,14 @@ import 'package:desk_console/utils/format_utils.dart';
 
 void main() {
   group('ProtocolMessages encoding and decoding', () {
-    test('HelloMessage encodes expected v0.4 JSON fields', () {
+    test('HelloMessage encodes expected v0.7 JSON fields', () {
       const hello = HelloMessage(token: 'sample-test-token');
       final decoded = jsonDecode(hello.toJsonString()) as Map<String, dynamic>;
 
       expect(decoded['type'], 'hello');
       expect(decoded['token'], 'sample-test-token');
       expect(decoded['app_version'], '0.1.0');
-      expect(decoded['protocol_version'], '0.4');
+      expect(decoded['protocol_version'], '0.7');
     });
 
     test('WelcomeMessage parses buttons without theme (v0.2 backward-compat)',
@@ -59,9 +59,343 @@ void main() {
       expect(welcome.theme, isNull);
       expect(welcome.buttons, hasLength(2));
       expect(welcome.buttons[0].id, 'browser');
+      expect(welcome.buttons[0].kind, ConsoleButton.kindAction);
+      expect(welcome.buttons[0].isFolder, isFalse);
+      expect(welcome.buttons[0].isAction, isTrue);
+      expect(welcome.buttons[0].children, isEmpty);
       expect(welcome.buttons[0].label, '瀏覽器');
       expect(welcome.buttons[0].icon, '🌐');
       expect(welcome.buttons[0].color, '#2563EB');
+    });
+
+    test(
+        'WelcomeMessage and ButtonsUpdatedMessage parse v0.6 folders, children, backward-compat omitted kind, and filter nested folders',
+        () {
+      final welcomeRaw = jsonEncode(<String, Object?>{
+        'type': 'welcome',
+        'ok': true,
+        'server_version': '0.6.0',
+        'protocol_version': '0.6',
+        'buttons': <Map<String, Object?>>[
+          // Legacy action button with omitted kind -> defaults to "action".
+          <String, Object?>{
+            'id': 'browser',
+            'label': '瀏覽器',
+            'icon': '🌐',
+            'color': '#2563EB',
+            // Extraneous children on an action button must be ignored.
+            'children': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'should_be_ignored',
+                'label': 'Ignored',
+                'icon': '❌',
+                'color': '#EF4444',
+              },
+            ],
+          },
+          // v0.6 folder with valid children and a disallowed nested folder.
+          <String, Object?>{
+            'id': 'folder_work',
+            'kind': 'folder',
+            'label': '工作工具',
+            'icon': '📁',
+            'color': '#0F766E',
+            'children': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'editor',
+                'kind': 'action',
+                'label': 'VS Code',
+                'icon': '💻',
+                'color': '#007ACC',
+              },
+              // Omitted kind inside children defaults to action.
+              <String, Object?>{
+                'id': 'terminal',
+                'label': '終端機',
+                'icon': '⌨️',
+                'color': '#10B981',
+              },
+              // Disallowed 2nd-level nested folder must be filtered out defensively.
+              <String, Object?>{
+                'id': 'nested_folder',
+                'kind': 'folder',
+                'label': '巢狀資料夾',
+                'icon': '📂',
+                'color': '#F59E0B',
+                'children': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'id': 'deep_child',
+                    'kind': 'action',
+                    'label': 'Deep',
+                    'icon': '🔎',
+                    'color': '#6366F1',
+                  },
+                ],
+              },
+            ],
+          },
+          // Unknown future kind should be safely ignored.
+          <String, Object?>{
+            'id': 'future_slider',
+            'kind': 'slider',
+            'label': 'Volume',
+            'icon': '🔊',
+            'color': '#8B5CF6',
+          },
+        ],
+      });
+
+      final parsedWelcome = ProtocolParser.parse(welcomeRaw);
+      expect(parsedWelcome, isA<WelcomeMessage>());
+      final welcome = parsedWelcome! as WelcomeMessage;
+      expect(welcome.protocolVersion, '0.6');
+      expect(welcome.buttons, hasLength(2));
+
+      final actionBtn = welcome.buttons[0];
+      expect(actionBtn.id, 'browser');
+      expect(actionBtn.kind, ConsoleButton.kindAction);
+      expect(actionBtn.isFolder, isFalse);
+      expect(actionBtn.children, isEmpty);
+      expect(actionBtn.toJson().containsKey('children'), isFalse);
+
+      final folderBtn = welcome.buttons[1];
+      expect(folderBtn.id, 'folder_work');
+      expect(folderBtn.kind, ConsoleButton.kindFolder);
+      expect(folderBtn.isFolder, isTrue);
+      expect(folderBtn.isAction, isFalse);
+      expect(folderBtn.label, '工作工具');
+      expect(folderBtn.icon, '📁');
+      expect(folderBtn.color, '#0F766E');
+      // Nested folder was filtered out; only the 2 valid action children remain.
+      expect(folderBtn.children, hasLength(2));
+      expect(folderBtn.children[0].id, 'editor');
+      expect(folderBtn.children[0].isFolder, isFalse);
+      expect(folderBtn.children[1].id, 'terminal');
+      expect(folderBtn.children[1].kind, ConsoleButton.kindAction);
+      expect(
+        folderBtn.children.any((ConsoleButton c) => c.id == 'nested_folder'),
+        isFalse,
+      );
+
+      // Round-trip serialization preserves folder kind and children.
+      final reparsedWelcome = ProtocolParser.parse(welcome.toJsonString());
+      expect(reparsedWelcome, isA<WelcomeMessage>());
+      expect(
+        (reparsedWelcome! as WelcomeMessage).buttons,
+        equals(welcome.buttons),
+      );
+
+      // buttons_updated parses folders and filters nested folders identically.
+      final updatedRaw = jsonEncode(<String, Object?>{
+        'type': 'buttons_updated',
+        'buttons': <Map<String, Object?>>[
+          <String, Object?>{
+            'id': 'folder_games',
+            'kind': 'folder',
+            'label': '遊戲',
+            'icon': '🎮',
+            'color': '#7C3AED',
+            'children': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'steam',
+                'kind': 'action',
+                'label': 'Steam',
+                'icon': '🕹️',
+                'color': '#171A21',
+              },
+              <String, Object?>{
+                'id': 'illegal_sub_folder',
+                'kind': 'folder',
+                'label': 'Illegal',
+                'icon': '🚫',
+                'color': '#EF4444',
+                'children': const <Object?>[],
+              },
+            ],
+          },
+        ],
+      });
+
+      final parsedUpdated = ProtocolParser.parse(updatedRaw);
+      expect(parsedUpdated, isA<ButtonsUpdatedMessage>());
+      final updated = parsedUpdated! as ButtonsUpdatedMessage;
+      expect(updated.buttons, hasLength(1));
+      expect(updated.buttons.first.isFolder, isTrue);
+      expect(updated.buttons.first.children, hasLength(1));
+      expect(updated.buttons.first.children.first.id, 'steam');
+    });
+
+    test(
+        'Protocol v0.7 parses icon_image on top-level actions, folders, and folder children and normalizes invalid filenames to null',
+        () {
+      const validPng = 'icon_0123456789abcdef.png';
+      const validJpg = 'icon_fedcba9876543210.jpg';
+      const validWebp = 'icon_a1b2c3d4e5f60789.webp';
+
+      final welcomeRaw = jsonEncode(<String, Object?>{
+        'type': 'welcome',
+        'ok': true,
+        'server_version': '0.7.0',
+        'protocol_version': '0.7',
+        'buttons': <Map<String, Object?>>[
+          <String, Object?>{
+            'id': 'browser',
+            'kind': 'action',
+            'label': '瀏覽器',
+            'icon': '🌐',
+            'icon_image': validPng,
+            'color': '#2563EB',
+          },
+          <String, Object?>{
+            'id': 'folder_work',
+            'kind': 'folder',
+            'label': '工作工具',
+            'icon': '📁',
+            'icon_image': validJpg,
+            'color': '#0F766E',
+            'children': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'editor',
+                'kind': 'action',
+                'label': 'VS Code',
+                'icon': '💻',
+                'icon_image': validWebp,
+                'color': '#007ACC',
+              },
+              <String, Object?>{
+                'id': 'child_empty',
+                'kind': 'action',
+                'label': '空白圖示',
+                'icon': '⌨️',
+                'icon_image': '   ',
+                'color': '#10B981',
+              },
+              <String, Object?>{
+                'id': 'child_traversal',
+                'kind': 'action',
+                'label': '路徑遍歷',
+                'icon': '🛡️',
+                'icon_image': '../secret.png',
+                'color': '#EF4444',
+              },
+            ],
+          },
+          <String, Object?>{
+            'id': 'omitted_icon',
+            'kind': 'action',
+            'label': '未設定圖片',
+            'icon': '⚡',
+            'color': '#F59E0B',
+          },
+          <String, Object?>{
+            'id': 'bad_ext',
+            'kind': 'action',
+            'label': '錯誤副檔名',
+            'icon': '🚫',
+            'icon_image': 'icon_0123456789abcdef.gif',
+            'color': '#64748B',
+          },
+        ],
+      });
+
+      final parsedWelcome = ProtocolParser.parse(welcomeRaw);
+      expect(parsedWelcome, isA<WelcomeMessage>());
+      final welcome = parsedWelcome! as WelcomeMessage;
+      expect(welcome.protocolVersion, '0.7');
+      expect(welcome.buttons, hasLength(4));
+
+      // Top-level action button preserves valid png icon_image.
+      expect(welcome.buttons[0].iconImage, validPng);
+      expect(welcome.buttons[0].validIconImage, validPng);
+
+      // Folder button preserves valid jpg icon_image and child webp icon_image.
+      final folder = welcome.buttons[1];
+      expect(folder.isFolder, isTrue);
+      expect(folder.iconImage, validJpg);
+      expect(folder.children, hasLength(3));
+      expect(folder.children[0].iconImage, validWebp);
+      expect(folder.children[1].iconImage, isNull);
+      expect(folder.children[2].iconImage, isNull);
+
+      // Omitted and invalid extension normalize to null.
+      expect(welcome.buttons[2].iconImage, isNull);
+      expect(welcome.buttons[2].toJson().containsKey('icon_image'), isFalse);
+      expect(welcome.buttons[3].iconImage, isNull);
+
+      // Exhaustive defensive normalization checks.
+      expect(ConsoleButton.normalizeIconImage(null), isNull);
+      expect(ConsoleButton.normalizeIconImage(''), isNull);
+      expect(ConsoleButton.normalizeIconImage('   '), isNull);
+      expect(ConsoleButton.normalizeIconImage(12345), isNull);
+      expect(ConsoleButton.normalizeIconImage('../secret.png'), isNull);
+      expect(
+        ConsoleButton.normalizeIconImage('..\\icon_0123456789abcdef.png'),
+        isNull,
+      );
+      expect(
+        ConsoleButton.normalizeIconImage('icons/icon_0123456789abcdef.png'),
+        isNull,
+      );
+      expect(ConsoleButton.normalizeIconImage('icon_123.gif'), isNull);
+      expect(ConsoleButton.normalizeIconImage('icon_123.png'), isNull);
+      expect(
+        ConsoleButton.normalizeIconImage('icon_0123456789ABCDEF.png'),
+        isNull,
+      );
+      expect(
+        ConsoleButton.normalizeIconImage('icon_0123456789abcdef.svg'),
+        isNull,
+      );
+      expect(
+        ConsoleButton.normalizeIconImage('  $validPng  '),
+        validPng,
+      );
+
+      // Round-trip serialization preserves valid icon_image across top-level, folder, and children.
+      final reparsedWelcome =
+          ProtocolParser.parse(welcome.toJsonString())! as WelcomeMessage;
+      expect(reparsedWelcome.buttons, equals(welcome.buttons));
+      expect(reparsedWelcome.buttons[0].iconImage, validPng);
+      expect(reparsedWelcome.buttons[1].iconImage, validJpg);
+      expect(reparsedWelcome.buttons[1].children[0].iconImage, validWebp);
+
+      // buttons_updated preserves icon_image on top-level actions, folders, and children.
+      final updatedRaw = jsonEncode(<String, Object?>{
+        'type': 'buttons_updated',
+        'buttons': <Map<String, Object?>>[
+          <String, Object?>{
+            'id': 'browser',
+            'kind': 'action',
+            'label': '瀏覽器',
+            'icon': '🌐',
+            'icon_image': validWebp,
+            'color': '#2563EB',
+          },
+          <String, Object?>{
+            'id': 'folder_work',
+            'kind': 'folder',
+            'label': '工作工具',
+            'icon': '📁',
+            'icon_image': validPng,
+            'color': '#0F766E',
+            'children': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'editor',
+                'kind': 'action',
+                'label': 'VS Code',
+                'icon': '💻',
+                'icon_image': validJpg,
+                'color': '#007ACC',
+              },
+            ],
+          },
+        ],
+      });
+      final updated =
+          ProtocolParser.parse(updatedRaw)! as ButtonsUpdatedMessage;
+      expect(updated.buttons[0].iconImage, validWebp);
+      expect(updated.buttons[1].iconImage, validPng);
+      expect(updated.buttons[1].children[0].iconImage, validJpg);
     });
 
     test('WelcomeMessage parses optional v0.3 theme object', () {
@@ -380,6 +714,218 @@ void main() {
       );
     });
 
+    test(
+        'AgyUsageMessage parses v0.5 payload with full-quota omitted fields, clamping/rounding, and unknown groups/buckets',
+        () {
+      final raw = jsonEncode(<String, Object?>{
+        'type': 'agy_usage',
+        'ok': true,
+        'fetched_at': '2026-12-31T10:42:35Z',
+        'stale': false,
+        'error': null,
+        'cooldown_remaining_seconds': 0,
+        'groups': <Map<String, Object?>>[
+          <String, Object?>{
+            'name': 'Gemini Models',
+            'description': 'Models within this group: Gemini Neon',
+            'buckets': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'gemini-weekly',
+                'name': 'Weekly Limit Remaining',
+                'window': 'weekly',
+                'remaining_fraction': 0.5649263,
+                'remaining_percent': 56,
+                'reset_time': '2027-01-04T17:21:43Z',
+                'description': 'You have used some of your weekly limit.',
+              },
+              // Full quota: remaining_fraction = 1, omitted reset_time & description.
+              <String, Object?>{
+                'id': '3p-5h',
+                'name': 'Five Hour Limit Remaining',
+                'window': '5h',
+                'remaining_fraction': 1,
+                'remaining_percent': 100,
+              },
+            ],
+          },
+          // Unknown future group & unknown bucket IDs with out-of-range/omitted percent.
+          <String, Object?>{
+            'name': 'Future Lab Models',
+            'buckets': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'future-burst-90d',
+                'name': 'Burst Pool',
+                'window': '90d',
+                'remaining_fraction': 1.42,
+              },
+              <String, Object?>{
+                'id': 'future-negative',
+                'name': 'Negative Clamp Test',
+                'remaining_fraction': -0.25,
+              },
+              <String, Object?>{
+                'id': 'future-round-omitted',
+                'name': 'Omitted Percent Test',
+                'remaining_fraction': 0.566,
+              },
+              // Malformed bucket missing id should be skipped safely.
+              <String, Object?>{
+                'name': 'Broken Bucket',
+                'remaining_fraction': 0.5,
+              },
+            ],
+          },
+        ],
+      });
+
+      final parsed = ProtocolParser.parse(raw);
+      expect(parsed, isA<AgyUsageMessage>());
+      final usage = parsed! as AgyUsageMessage;
+      expect(usage.ok, isTrue);
+      expect(usage.stale, isFalse);
+      expect(usage.error, isNull);
+      expect(usage.cooldownRemainingSeconds, 0);
+      expect(usage.fetchedAt, DateTime.utc(2026, 12, 31, 10, 42, 35));
+      expect(usage.groups, hasLength(2));
+
+      final geminiGroup = usage.groups[0];
+      expect(geminiGroup.name, 'Gemini Models');
+      expect(geminiGroup.description, contains('Gemini Neon'));
+      expect(geminiGroup.buckets, hasLength(2));
+      expect(geminiGroup.buckets[0].remainingFraction, closeTo(0.5649263, 1e-6));
+      expect(geminiGroup.buckets[0].remainingPercent, 56);
+      expect(geminiGroup.buckets[0].isFullUnused, isFalse);
+      expect(
+        geminiGroup.buckets[0].resetTime,
+        DateTime.utc(2027, 1, 4, 17, 21, 43),
+      );
+
+      final fullBucket = geminiGroup.buckets[1];
+      expect(fullBucket.remainingFraction, 1.0);
+      expect(fullBucket.remainingPercent, 100);
+      expect(fullBucket.resetTime, isNull);
+      expect(fullBucket.description, isNull);
+      expect(fullBucket.isFullUnused, isTrue);
+
+      final unknownGroup = usage.groups[1];
+      expect(unknownGroup.name, 'Future Lab Models');
+      expect(unknownGroup.description, isNull);
+      expect(unknownGroup.buckets, hasLength(3));
+      expect(unknownGroup.buckets[0].id, 'future-burst-90d');
+      expect(unknownGroup.buckets[0].remainingFraction, 1.0);
+      expect(unknownGroup.buckets[0].remainingPercent, 100);
+      expect(unknownGroup.buckets[0].isFullUnused, isTrue);
+      expect(unknownGroup.buckets[1].remainingFraction, 0.0);
+      expect(unknownGroup.buckets[1].remainingPercent, 0);
+      expect(unknownGroup.buckets[2].remainingFraction, closeTo(0.566, 1e-6));
+      expect(unknownGroup.buckets[2].remainingPercent, 57);
+
+      // Round-trip equality.
+      final reparsed = ProtocolParser.parse(usage.toJsonString());
+      expect(reparsed, equals(usage));
+    });
+
+    test('AgyUsageMessage parses stale error and empty error payloads safely',
+        () {
+      final staleRaw = jsonEncode(<String, Object?>{
+        'type': 'agy_usage',
+        'ok': false,
+        'fetched_at': '2026-12-31T10:39:35Z',
+        'stale': true,
+        'error': 'agy CLI timed out after 10s',
+        'cooldown_remaining_seconds': 28,
+        'groups': <Map<String, Object?>>[
+          <String, Object?>{
+            'name': 'Cached Group',
+            'buckets': <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'cached-bucket',
+                'name': 'Cached Bucket',
+                'remaining_fraction': 0.5,
+                'remaining_percent': 50,
+              },
+            ],
+          },
+        ],
+      });
+
+      final parsedStale = ProtocolParser.parse(staleRaw)! as AgyUsageMessage;
+      expect(parsedStale.ok, isFalse);
+      expect(parsedStale.stale, isTrue);
+      expect(parsedStale.error, 'agy CLI timed out after 10s');
+      expect(parsedStale.cooldownRemainingSeconds, 28);
+      expect(parsedStale.groups, hasLength(1));
+
+      final emptyErrorRaw = jsonEncode(<String, Object?>{
+        'type': 'agy_usage',
+        'ok': false,
+        'fetched_at': null,
+        'stale': false,
+        'error': 'agy CLI not found',
+        'groups': const <Object?>[],
+      });
+      final parsedEmpty = ProtocolParser.parse(emptyErrorRaw)! as AgyUsageMessage;
+      expect(parsedEmpty.ok, isFalse);
+      expect(parsedEmpty.stale, isFalse);
+      expect(parsedEmpty.fetchedAt, isNull);
+      expect(parsedEmpty.groups, isEmpty);
+
+      // Malformed payloads return null safely.
+      expect(ProtocolParser.parse('{"type":"agy_usage"}'), isNull);
+      expect(
+        ProtocolParser.parse('{"type":"agy_usage","ok":true,"groups":"bad"}'),
+        isNull,
+      );
+    });
+
+    test(
+        'RefreshAgyUsageMessage and AgyUsageRefreshResultMessage round-trip cleanly',
+        () {
+      const req = RefreshAgyUsageMessage(requestId: 'refresh-req-1');
+      final decodedReq = jsonDecode(req.toJsonString()) as Map<String, dynamic>;
+      expect(decodedReq['type'], 'refresh_agy_usage');
+      expect(decodedReq['request_id'], 'refresh-req-1');
+      expect(ProtocolParser.parse(req.toJsonString()), equals(req));
+
+      final okResultRaw = jsonEncode(<String, Object?>{
+        'type': 'agy_usage_refresh_result',
+        'request_id': 'refresh-req-1',
+        'ok': true,
+        'cooldown_remaining_seconds': 30,
+        'message': 'Usage refreshed',
+      });
+      final okResult =
+          ProtocolParser.parse(okResultRaw)! as AgyUsageRefreshResultMessage;
+      expect(okResult.requestId, 'refresh-req-1');
+      expect(okResult.ok, isTrue);
+      expect(okResult.errorCode, isNull);
+      expect(okResult.cooldownRemainingSeconds, 30);
+      expect(okResult.message, 'Usage refreshed');
+
+      final cooldownRaw = jsonEncode(<String, Object?>{
+        'type': 'agy_usage_refresh_result',
+        'request_id': 'refresh-req-2',
+        'ok': false,
+        'error_code': ProtocolErrorCode.cooldown,
+        'cooldown_remaining_seconds': 24,
+        'message': 'Please wait 24s before refreshing again',
+      });
+      final cooldownResult =
+          ProtocolParser.parse(cooldownRaw)! as AgyUsageRefreshResultMessage;
+      expect(cooldownResult.ok, isFalse);
+      expect(cooldownResult.errorCode, 'COOLDOWN');
+      expect(cooldownResult.cooldownRemainingSeconds, 24);
+      expect(
+        ProtocolParser.parse(cooldownResult.toJsonString()),
+        equals(cooldownResult),
+      );
+
+      expect(
+        ProtocolParser.parse('{"type":"agy_usage_refresh_result"}'),
+        isNull,
+      );
+    });
+
     test('ProtocolParser handles unknown future message types safely', () {
       final raw = jsonEncode(<String, Object?>{
         'type': 'future_widget_v99',
@@ -404,7 +950,7 @@ void main() {
   });
 
   group('ConnectionConfig validation', () {
-    test('builds valid wsUri and masks token in toString', () {
+    test('builds valid wsUri, iconUri, and masks token in toString', () {
       const config = ConnectionConfig(
         host: ' 192.168.1.50 ',
         port: 8765,
@@ -412,6 +958,10 @@ void main() {
       );
       expect(config.isValid, isTrue);
       expect(config.wsUri.toString(), 'ws://192.168.1.50:8765/ws');
+      expect(
+        config.iconUri('icon_0123456789abcdef.png').toString(),
+        'http://192.168.1.50:8765/icons/icon_0123456789abcdef.png',
+      );
       expect(config.toString(), isNot(contains('secret-token')));
     });
 
@@ -502,6 +1052,67 @@ void main() {
         ),
         '1天前',
       );
+
+      // Reset countdown formatting (days+hours, exact days, hours+minutes, minutes, expired).
+      final baseUtc = DateTime.utc(2026, 12, 31, 10, 42, 0);
+      expect(FormatUtils.formatResetCountdown(null, now: baseUtc), '');
+      expect(
+        FormatUtils.formatResetCountdown(
+          baseUtc.add(const Duration(days: 4, hours: 6, minutes: 39)),
+          now: baseUtc,
+        ),
+        '4天 6小時後重置',
+      );
+      expect(
+        FormatUtils.formatResetCountdown(
+          baseUtc.add(const Duration(days: 3)),
+          now: baseUtc,
+        ),
+        '3天後重置',
+      );
+      expect(
+        FormatUtils.formatResetCountdown(
+          baseUtc.add(const Duration(hours: 4, minutes: 7, seconds: 20)),
+          now: baseUtc,
+        ),
+        '4小時 7分後重置',
+      );
+      expect(
+        FormatUtils.formatResetCountdown(
+          baseUtc.add(const Duration(hours: 2)),
+          now: baseUtc,
+        ),
+        '2小時後重置',
+      );
+      expect(
+        FormatUtils.formatResetCountdown(
+          baseUtc.add(const Duration(minutes: 12, seconds: 15)),
+          now: baseUtc,
+        ),
+        '12分後重置',
+      );
+      expect(
+        FormatUtils.formatResetCountdown(
+          baseUtc.add(const Duration(seconds: 30)),
+          now: baseUtc,
+        ),
+        '即將重置',
+      );
+      expect(
+        FormatUtils.formatResetCountdown(
+          baseUtc.subtract(const Duration(minutes: 5)),
+          now: baseUtc,
+        ),
+        '即將重置',
+      );
+
+      // Local HH:mm:ss conversion.
+      final localExpected = baseUtc.toLocal();
+      final expectedHms =
+          '${localExpected.hour.toString().padLeft(2, '0')}:'
+          '${localExpected.minute.toString().padLeft(2, '0')}:'
+          '${localExpected.second.toString().padLeft(2, '0')}';
+      expect(FormatUtils.formatLocalTimeHms(baseUtc), expectedHms);
     });
 
     test('parses BatteryStatus channel maps safely', () {

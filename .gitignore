@@ -4,7 +4,10 @@ pc-agent/config.yaml
 config.*.yaml
 !config.example.yaml
 !pc-agent/config.example.yaml
+backups/
 pc-agent/backups/
+icons/
+pc-agent/icons/
 *.bak
 
 # Python artifacts
@@ -20,6 +23,7 @@ __pycache__/
 app/.dart_tool/
 app/.packages
 app/build/
+build/
 app/.flutter-plugins*
 app/android/local.properties
 app/android/.gradle/
@@ -47,3 +51,5 @@ y27-desktop-console-spec.md
 desk-console-orca-bot-kickoff.md
 desk-console-orca-m1.5-kickoff.md
 desk-console-orca-m2-m3-kickoff.md
+desk-console-orca-*.md
+orca-desk-console-handoff.md
