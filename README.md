@@ -2,7 +2,7 @@
 
 把閒置智慧型手機或平板固定放在桌邊，變身成一台專屬的 **Windows 桌面控制台**：點按按鈕即可快速啟動電腦上的程式、捷徑、網頁或資料夾，透過電腦端本機網頁編輯器拖曳編排按鈕並即時同步至手機畫面，同時內建即時系統與 NVIDIA 顯卡數據監測、三頁左右滑動（快速啟動／數據監測／時鐘狀態與夜間調暗）、本機唯讀 AI Session 狀態小卡、Antigravity 額度顯示、按鈕資料夾（群組）、自定義按鈕 icon 圖片，以及 AI 權限請求批核通知與單鍵拒絕（階段 A）。
 
-**目前版本：Protocol v0.8**（向下相容 v0.2–v0.7 與舊版 `config.yaml`）。
+**目前版本：v0.8.1（Protocol v0.8）**（向下相容 v0.2–v0.7 與舊版 `config.yaml`）。
 
 ### 功能亮點
 
@@ -12,7 +12,10 @@
 - **Antigravity 額度顯示（v0.5）**：電腦端於背景執行緒透過 `agy usage --json`（`shell=False`、10 秒逾時）取得 Claude 與 Gemini 額度並快取 3 分鐘，失敗時保留舊資料並標示更新時間，手機端支援 30 秒冷卻手動重整；`ai_sessions` 保留 Codex 唯讀偵測。
 - **按鈕資料夾／群組（v0.6）**：頂層資料夾按鈕點入 4×3 子格（最多 11 顆子按鈕＋右下角固定「上一頁」），深度限一層，編輯器可於預覽中點入資料夾拖曳排序並即時同步，向下相容舊版 `config.yaml`。
 - **自定義按鈕 icon 圖片（v0.7）**：支援上傳 PNG／JPG／WebP（magic-bytes 檢查、`≤ 512 KB`、`≤ 1024×1024`），由系統產生隨機檔名存於本機 `pc-agent/icons/`（已進 `.gitignore`），區網 Bearer 認證搭配雙層快取（記憶體＋磁碟），載入失敗自動 fallback 回 Emoji，刪除或替換時自動清理孤立圖檔。
-- **AI 權限請求批核階段 A（v0.8，通知＋Deny-only）**：提供雙層驗證之 localhost 中繼 API（`loopback`＋`approvals.relay_token`）、128-bit 隨機 `approval_ref`、單次決定防重、雙端規範化 `content_sha256` 驗簽、60 秒逾時自動失效退回電腦端、斷線 fail-closed，以及本機 `pc-agent/audit/approvals.jsonl` 稽核紀錄（已進 `.gitignore`）。
+- **AI 權限請求批核階段 A（v0.8 / v0.8.1，通知＋Deny-only，方案 A+C 混合自動橋接）**：
+  - 提供雙層驗證之 localhost 中繼 API（`loopback`＋`approvals.relay_token`）、128-bit 隨機 `approval_ref`、單次決定防重、雙端規範化 `content_sha256` 驗簽、60 秒逾時自動失效退回電腦端、斷線 fail-closed，以及本機 `pc-agent/audit/approvals.jsonl` 稽核紀錄（已進 `.gitignore`）。
+  - **v0.8.1 自動批核橋接（方案 A+C 混合）**：`pc-agent/orca_watcher.py` 採純 Python 背景唯讀觀察者（僅在 `connected_clients > 0` 時每 1 秒唯讀輪詢 `orca orchestration inbox --full --json`，具備啟動基準線防重播歷史、異常指數退避 2s→30s、只讀不寫）；搭配 `pc-agent/relay_bridge.py`（`forward`／`wait`／`resolve`）與 `source_approval_id` 跨路徑去重，手機按 Deny 後由 coordinator 以真實身分執行 `orca orchestration deny`（絕不偽造 `--from`），採兩階段 `deny_requested`＋60 秒執行緩衝＋CAS `/resolved` 守衛（`409` 防覆寫），失敗時誠實轉 `delivery_failed` 退回電腦端處理。
+  - **App 端遮罩體驗升級（v0.8.1）**：結果與逾時自動關閉（`denied` 1.5s、`already_resolved` 0.6s、失敗類 2.0s、`expired` 3.0s）、多筆批核排隊顯示佇列數、透過一次性 WS `approval_displayed` 讓每筆 TTL 從跳出遮罩起算（不扣排隊時間，且受後端 `3×TTL` 安全上限保護），以及 `welcome.pending_approval_refs` 重連對帳。
 
 本專案採 **MIT 授權**開源，手機端使用 **Flutter** 開發（目前優先驗證 Android，保留日後擴充至 iOS／平板／桌面端的彈性），搭配 Windows 端 **Python（FastAPI）** 輕量服務與零建置原生 HTML/CSS/JS 網頁編輯器（`admin/`），透過純區網 WebSocket 即時通訊。
 
@@ -60,6 +63,7 @@
 | **包 2：按鈕資料夾／群組** | 協定升級至 v0.6：頂層資料夾按鈕點入 4×3 子格（最多 11 顆子按鈕＋右下角固定「上一頁」）、資料夾深度限一層；編輯器預覽可點入資料夾拖曳排序並即時同步手機；向下相容舊版 `config.yaml`；安全邊界維持白名單 `action_id` | **已完成（v0.6）** |
 | **包 3：自定義按鈕 icon 圖片** | 協定升級至 v0.7：編輯器上傳 PNG／JPG／WebP（`≤ 512 KB`、`≤ 1024×1024`），純標準函式庫 magic-bytes 驗證並由系統產生隨機檔名，存放於本機 `pc-agent/icons/`（已列入 `.gitignore`）；區網手機以 Bearer token 驗證讀取並採雙層快取（記憶體＋磁碟），載入失敗自動 fallback 回 Emoji；刪除或替換按鈕時自動清理孤立圖檔 | **已完成（v0.7）** |
 | **包 4（階段 A）：AI 權限請求批核（通知＋Deny-only）** | 協定升級至 v0.8：新增雙層驗證之 localhost 中繼 API（`loopback`＋`approvals.relay_token`）、128-bit 隨機 `approval_ref`、單次決定防重、雙端規範化 `content_sha256` 驗簽、60 秒逾時自動失效退回電腦端、斷線 fail-closed、手機全螢幕批核覆蓋層（僅提供 Deny，不開放 Allow），以及本機 `pc-agent/audit/approvals.jsonl` 稽核紀錄（已列入 `.gitignore`） | **已完成（v0.8）** |
+| **v0.8.1：批核自動轉交橋接與遮罩體驗升級（方案 A+C 混合）** | 維持 Protocol v0.8 向下相容與嚴格 Deny-only：`pc-agent/orca_watcher.py` 背景唯讀觀察者（僅於 `connected_clients > 0` 每 1 秒輪詢、啟動基準線、2s→30s 退避）＋`pc-agent/relay_bridge.py`（`forward`／`wait`／`resolve`、`source_approval_id` 跨路徑去重、兩階段 `deny_requested`＋60s 執行緩衝＋CAS `/resolved` `409` 防覆寫）；App 端補齊自動關閉倒數、多筆佇列提示、一次性 `approval_displayed` 顯示起算 TTL 與 `welcome.pending_approval_refs` 重連對帳 | **已完成（v0.8.1）** |
 | **Phase 2** | Tauri 桌面殼（`desktop/`）、手機與電腦開機自啟、QR Code 配對、天氣、媒體／音量控制 | 規劃中 |
 
 ### 已知限制（Known Limitations）
@@ -67,10 +71,11 @@
 - **額度與 AI Session 偵測**：
   - **Claude 與 Gemini 額度**現已可透過電腦端本機官方 `agy usage --json` CLI 讀取並顯示於手機數據監測頁（需電腦已安裝並登入 Antigravity CLI）。
   - `ai_sessions` 維持**本機程序／rollout 唯讀偵測**，絕不逆向或直接呼叫各廠商雲端 API；目前保留並穩定偵測 **Codex** 本機工作階段。
-- **AI 權限請求批核（階段 A，v0.8）**：
-  - 批核目前僅支援 **通知＋Deny-only**；**Allow 尚未開放**，且未開啟 Orca 全域 coordinator approve 設定（後端對非 `deny` 決定一律拒收並回傳 `allow_disabled`）。
-  - 批核僅支援 **Orca orchestration worker**（不涵蓋一般手動對話、bot 聊天室或獨立 Codex TUI／exec）。
-  - **檔案修改類 diff 完整性尚未驗證**（目前實測已確認 shell 指令類 escalation 於 `summary.title` 具完整命令字串，檔案修改類 diff 完整度仍待後續驗證）。
+- **AI 權限請求批核（階段 A，v0.8 / v0.8.1）**：
+  - 目前維持階段 A 嚴格 **Deny-only**，不開放遠端 Allow，亦未開啟 Orca 全域 coordinator approve 設定（後端對非 `deny` 決定一律拒收並回傳 `allow_disabled`）。
+  - 背景觀察者每 1 秒唯讀偵測（僅在手機連線時啟用）；若電腦端在 1 秒內快速處理完畢，手機不跳遮罩屬設計行為。
+  - 批核僅涵蓋 **Orca orchestration worker**（不涵蓋一般手動對話、bot 聊天室或獨立 Codex TUI／exec）。
+  - **大型檔案修改類 diff 可能被 Orca 截斷**（目前實測已確認 shell 指令類 escalation 於 `summary.title`／`detail` 具完整命令字串，大型檔案 diff 完整度受 Orca 端摘要長度限制，內容不完整時手機會明確標示）。
 
 > **關於桌面殼（`desktop/`）**：網頁版編輯器 `http://localhost:8765/admin` 已提供完整的本機圖形化編輯與即時同步體驗；後續規劃以 Tauri 封裝同一份 `admin/` 介面提供獨立視窗與系統匣圖示。
 
@@ -97,14 +102,18 @@ desk-console/
 │   ├── ai_sessions.py                   # 純唯讀本機 AI Session 狀態採集與白名單去敏器（保留 Codex）
 │   ├── agy_usage.py                     # 本機 `agy usage --json` 額度採集、快取與冷卻控制（v0.5）
 │   ├── icons.py                         # 自訂按鈕 icon 驗證、隨機檔名儲存與孤立檔清理（v0.7）
-│   ├── approvals.py                     # AI 權限批核階段 A 狀態機、content_sha256 與稽核記錄器（v0.8）
+│   ├── approvals.py                     # AI 權限批核階段 A 狀態機（兩階段 deny_requested、CAS、排隊顯示 TTL）與稽核（v0.8 / v0.8.1）
+│   ├── orca_watcher.py                  # 純 Python 背景唯讀 Orca Inbox 觀察者（僅有連線時 1s 輪詢、基準線、退避）（v0.8.1）
+│   ├── relay_bridge.py                  # 本機批核橋接 CLI（forward / wait / resolve，跨路徑去重）（v0.8.1）
 │   ├── config.example.yaml              # 設定檔範本（安全可提交，使用通用佔位設定）
 │   ├── requirements.txt                 # Python 相依套件（含 FastAPI、uvicorn、PyYAML、psutil）
 │   ├── tests/fixtures/                  # 去敏後的測試樣本資料
 │   ├── test_agent.py                    # 單元、WebSocket、監測、AI Session、資料夾與管理 API 安全測試
 │   ├── test_agy_usage.py                # Antigravity 額度採集測試
 │   ├── test_icons.py                    # 自訂 icon 上傳／讀取／清理安全測試
-│   └── test_approvals.py                # AI 權限批核階段 A 安全、驗簽、防重、逾時與稽核測試
+│   ├── test_approvals.py                # AI 權限批核階段 A 狀態機、緩衝窗、CAS、排隊顯示 TTL 與稽核測試
+│   ├── test_orca_watcher.py             # 背景唯讀 Orca Inbox 觀察者基準線、去重、暫停與退避測試
+│   └── test_relay_bridge.py             # 本機批核橋接 CLI 單元與子行程端到端測試
 ├── shared/
 │   └── protocol.md                      # WebSocket + JSON 與管理／批核中繼 API 協定規格（v0.8）
 ├── LICENSE                              # MIT 授權條款
@@ -153,9 +162,10 @@ python agent.py
   - 若電腦已安裝 Antigravity CLI（`agy`），`pc-agent` 會於背景執行緒以 `shell=False`、10 秒逾時呼叫 `agy usage --json` 取得 Claude 與 Gemini 額度，不阻塞每秒 `metrics` 推播。
   - 結果快取 3 分鐘；呼叫失敗時保留上次成功資料並附上最後更新時間；手機端可手動重整（30 秒冷卻）。
   - 未安裝 `agy` 時僅顯示無法取得狀態，不影響其他功能。
-- AI 權限請求批核階段 A（v0.8，通知＋Deny-only）：
+- AI 權限請求批核階段 A（v0.8 / v0.8.1，通知＋Deny-only，方案 A+C 混合）：
   - 首次啟動若設定檔尚未包含 `approvals.relay_token`，`pc-agent` 會自動產生隨機本機中繼憑證並寫入本機 `config.yaml`（絕不印出於日誌或回傳至區網）。
-  - 提供雙層驗證之 localhost 中繼 API（`/api/approvals*`，強制 `loopback`＋`approvals.relay_token`）、128-bit 隨機 `approval_ref`、單次決定防重、雙端規範化 `content_sha256` 驗簽、60 秒逾時自動失效退回電腦端與斷線 fail-closed；所有事件逐筆寫入本機 `pc-agent/audit/approvals.jsonl`（已列入 `.gitignore`）。
+  - 提供雙層驗證之 localhost 中繼 API（`/api/approvals*`，強制 `loopback`＋`approvals.relay_token`）、128-bit 隨機 `approval_ref`、單次決定防重、雙端規範化 `content_sha256` 驗簽、60 秒逾時自動失效退回電腦端與斷線 fail-closed；所有事件逐筆寫入本機 `pc-agent/audit/approvals.jsonl`（橋接狀態存於 `pc-agent/audit/relay_bridge_state.json`，整個 `pc-agent/audit/` 已列入 `.gitignore`）。
+  - `python agent.py` 預設啟用純 Python 唯讀背景觀察者 `orca_watcher.py`（僅在 `connected_clients > 0` 時每 1 秒輪詢 `orca orchestration inbox --full --json`，只讀不寫、啟動基準線防重播歷史、異常退避 2s→30s）；Coordinator 透過 `relay_bridge.py`（`forward`／`wait`／`resolve`）與 `source_approval_id` 跨路徑去重，手機按 Deny 後以真實身分執行 `orca orchestration deny`（兩階段 `deny_requested`＋60 秒執行緩衝＋CAS `/resolved` `409` 防覆寫，失敗誠實轉 `delivery_failed`）。
   - 目前階段 A 僅支援通知與單鍵拒絕（Deny-only），**尚未開放 Allow**。
 - 需要新增或調整按鈕時，直接開啟本機網頁編輯器 **`http://localhost:8765/admin`** 即可圖形化編輯並即時同步手機，不需手動改 YAML 或重啟服務。
 
@@ -252,7 +262,7 @@ flutter build apk --debug
    - **第 1 頁（快速啟動）**：深色玻璃擬態（零 `BackdropFilter`）4×3 按鈕格；點按按鈕即時收到執行回饋並具備 1 秒防誤觸保護；點按資料夾按鈕進入子格，右下角「上一頁」返回；設有自訂圖片的按鈕顯示圖片，載入失敗自動改顯示 Emoji。
    - **第 2 頁（數據監測）**：每秒更新 CPU／記憶體／網路速率／系統運行時間與 60 秒 sparkline 走勢圖，偵測到 NVIDIA 顯卡時自動顯示 GPU 與溫度卡片，並於下方顯示 Antigravity 額度卡片（Claude 與 Gemini 額度，支援 30 秒冷卻手動重整）與本機唯讀 Codex AI Session 狀態小卡。
    - **第 3 頁（時鐘與狀態）**：大型數位時鐘、日期、電腦連線狀態，以及手機即時電量與充電狀態；夜間調暗模式可於設定頁手動切換並自動持久化。
-   - **全螢幕 AI 權限批核通知覆蓋層（v0.8 階段 A）**：當受監管的 Orca orchestration worker 觸發權限請求時，手機會即時彈出高對比通知覆蓋層（暫停夜間調暗），支援雙向捲動檢視完整請求內容與單鍵拒絕（Deny-only，不提供 Allow）；手機端於收到請求時同步重算 `content_sha256` 驗簽，驗簽失敗、斷線或逾時時立即鎖死按鈕並 fail-closed 退回電腦端處理。
+   - **全螢幕 AI 權限批核通知覆蓋層（v0.8 / v0.8.1 階段 A）**：當受監管的 Orca orchestration worker 觸發權限請求時，手機會即時彈出高對比通知覆蓋層（暫停夜間調暗），支援雙向捲動檢視完整請求內容與單鍵拒絕（Deny-only，不提供 Allow）；手機端同步重算 `content_sha256` 驗簽，支援結果與逾時自動關閉（`denied` 1.5s、`already_resolved` 0.6s、失敗類 2.0s、`expired` 3.0s）、多筆批核排隊顯示佇列數、透過一次性 `approval_displayed` 從切至前景起算 TTL，以及 `welcome.pending_approval_refs` 重連對帳，驗簽失敗、斷線或逾時時立即鎖死按鈕並 fail-closed 退回電腦端處理。
 
 #### 3. Funtouch OS（與其他 Android 系統）電池白名單提醒
 
@@ -266,20 +276,20 @@ flutter build apk --debug
 
 ## 測試與驗證基線
 
-目前 v0.8 版本的驗證基線如下（提交前皆須全數通過）：
+目前 v0.8.1 版本的驗證基線如下（提交前皆須全數通過）：
 
 | 項目 | 指令 | 基線結果 |
 |---|---|---|
-| 電腦端單元與整合測試 | `python -m pytest`（於 `pc-agent/` 虛擬環境中執行） | **51 passed** |
-| 網頁編輯器語法檢查 | `node --check admin/app.js` | 無錯誤 |
+| 電腦端單元與整合測試 | `python -m pytest`（於 `pc-agent/` 虛擬環境中執行） | **71 passed** |
+| 網頁編輯器語法檢查 | `node --check admin/app.js` | **0 errors**（無錯誤） |
 | Flutter 靜態分析 | `flutter analyze`（於 `app/`） | **No issues found**（0 issues） |
-| Flutter 單元與 Widget 測試 | `flutter test`（於 `app/`） | **89 passed** |
+| Flutter 單元與 Widget 測試 | `flutter test`（於 `app/`） | **106 passed** |
 
 ---
 
 ## 通訊協定
 
-完整的 WebSocket + JSON 與本機管理／批核中繼 API 協定規格（Protocol v0.8，包含 `hello`、`welcome`、`buttons_updated`、`theme`、`action`、`action_result`、`ping`／`pong`、`metrics`、`ai_sessions`、`agy_usage`、`refresh_agy_usage`、`agy_usage_refresh_result`、`approval_request`、`approval_decision`、`approval_result`、`approval_resolved`、資料夾按鈕與 `icon_image` 欄位、錯誤碼、`/api/buttons`、`/api/browse`、`/api/icons`、`/api/approvals*` 與 `/icons/<檔名>`）請參閱 [shared/protocol.md](shared/protocol.md)。歡迎社群依此協定開發其他平台的客戶端或電腦端代理程式。
+完整的 WebSocket + JSON 與本機管理／批核中繼 API 協定規格（Protocol v0.8，包含 `hello`、`welcome`（含 `pending_approval_refs`）、`buttons_updated`、`theme`、`action`、`action_result`、`ping`／`pong`、`metrics`、`ai_sessions`、`agy_usage`、`refresh_agy_usage`、`agy_usage_refresh_result`、`approval_request`、`approval_displayed`、`approval_decision`、`approval_result`、`approval_resolved`、資料夾按鈕與 `icon_image` 欄位、錯誤碼、`/api/buttons`、`/api/browse`、`/api/icons`、`/api/approvals*` 與 `/icons/<檔名>`）請參閱 [shared/protocol.md](shared/protocol.md)。歡迎社群依此協定開發其他平台的客戶端或電腦端代理程式。
 
 ---
 

@@ -170,6 +170,7 @@ Client 在連線建立後應**立即**發送 `hello` 進行身分驗證：
 | `protocol_version` | string | 是 | Server 使用的協定版本（`"0.7"`） |
 | `buttons` | array | 是 | 頂層按鈕與資料夾顯示清單；順序即為 App 顯示順序（可為空陣列 `[]`） |
 | `theme` | object | 否 | 選配主題物件（見第 3 節）；省略時 Client 採用預設 `dark_glass` / `#38BDF8` |
+| `pending_approval_refs` | string[] | 否（v0.8+ 固定提供） | 目前處於活動狀態（`pending` 或 `deny_requested`）的 `approval_ref` 清單，供手機斷線重連時即時對帳並鎖定已結案之殘留批核卡片（無活動批核時為 `[]`） |
 
 #### `buttons[]` 顯示元素結構（WebSocket 專用，v0.7 支援按鈕資料夾與自訂圖片 icon）
 
@@ -923,12 +924,15 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
 5. **只綁區網＋既有 Token＋本機中繼呼叫者驗證＋不可猜測 ID＋單次決定**：
    - **本機中繼 API 強制驗證呼叫者身分**：`/api/approvals`、`/api/approvals/{approval_ref}`、`/api/approvals/{approval_ref}/resolved` 除強制 **localhost-only**（非 loopback 一律 `403`）外，**必須驗證專屬本機中繼憑證**（標頭 `X-Relay-Token: <relay_token>` 或 `Authorization: Bearer <relay_token>`，對應 `config.yaml` 之 `approvals.relay_token`，以常數時間 `hmac.compare_digest` 比對；缺少或錯誤一律回傳 HTTP `401 Unauthorized`），杜絕任意本機程式未經授權偽造 POST 批核請求。`approvals.relay_token` 絕不可出現在 `/api/buttons` 回應、WebSocket 訊息、日誌或稽核檔中。
    - `pc-agent` ↔ 手機端僅走既有區網 WebSocket（`hello` 常數時間 `server.token` 驗證）。
-   - **不可猜測的 `approval_ref`**：由 `pc-agent` 使用密碼學安全亂數產生（`secrets.token_hex(16)`，128-bit 隨機 32 字元小寫 hex，嚴禁使用遞增序號或可預測值），**且嚴禁外流 Orca 原始 `approval_id`、本機敏感路徑憑證或任何 token**。
-   - **單次決定不可重複（One-Shot Invariant）**：每筆 `approval_ref` 最多僅能被決定一次；一旦進入終態（`denied` / `expired` / `already_resolved` / `delivery_failed`），任何後續重複決定皆須**立即拒絕（`outcome: "already_resolved"` 或 `"expired"`）並強制寫入本機稽核紀錄**。
+   - **不可猜測的 `approval_ref`**：由 `pc-agent` 使用密碼學安全亂數產生（`secrets.token_hex(16)`，128-bit 隨機 32 字元小寫 hex，嚴禁使用遞增序號或可預測值），**且嚴禁將 Orca 原始 `approval_id`（可選傳入為本機 `source_approval_id`）、本機敏感路徑憑證或任何 token 透過 WebSocket 外送給手機端**。Orca 原始 `approval_id` 僅允許留存於電腦本機記憶體、本機稽核檔 `pc-agent/audit/approvals.jsonl` 與本機橋接狀態檔 `pc-agent/audit/relay_bridge_state.json`。
+   - **兩階段拒絕狀態機與單次決定不可重複（Two-Phase Deny & One-Shot Invariant）**：每筆 `approval_ref` 最多僅能受理一次手機端決定。手機點按拒絕並通過驗證後，先進入中間態 **`deny_requested`**（**禁止假裝已拒絕**：不直接標記 `denied`，亦不廣播 `approval_resolved(outcome="denied")`），待電腦端真正執行 `orca orchestration deny` 並呼叫 `/resolved` 回報真實結果後，才進入終態（`denied` / `expired` / `already_resolved` / `delivery_failed`）並廣播 `approval_resolved`。一旦進入 `deny_requested` 或任何終態，後續重複的 `approval_decision` 皆須立即拒絕（`expired` 回 `"expired"`，其餘回 `"already_resolved"`）並寫入本機稽核紀錄。
 6. **逾時自動失效（預設 60 秒）**：
    - 單筆批核請求預設存活時間（TTL）為 **`60` 秒**（可於 `config.yaml` 的 `approvals.ttl_seconds` 設定，限定範圍 `30`–`120` 秒）。
-   - **雙重逾時鎖定**：
-     - Server 以單調時鐘（`time.monotonic()`）與 `expires_at` 判定，到期立即標記 `expired`、廣播 `approval_resolved`（`outcome: "expired"`），之後收到任何決定一律拒收並寫稽核。
+   - **雙重逾時鎖定（涵蓋 `pending` 與 `deny_requested`）**：
+     - Server 以單調時鐘（`time.monotonic()`）與 `expires_at` 判定：
+       - 若到期時原為 `pending` → 轉終態 `expired`、寫稽核 `event: "expired"`、喚醒等待者、廣播 `approval_resolved`（`outcome: "expired"`）。
+       - 若請求由 `pending` 轉入 `deny_requested`，後端將到期時間延長至 `max(原到期時間, now + 60s)` 作為電腦端執行緩衝窗（防止倒數尾聲才按 Deny 導致競態）；若超過緩衝窗仍未收到 `/resolved`，轉終態 `delivery_failed`（`message`: `"電腦端未於時限內完成拒絕，請直接於電腦端處理"`）、寫稽核 `event: "deny_failed"`、喚醒等待者、廣播 `approval_resolved`（`outcome: "delivery_failed"`），**絕不假裝已拒絕**。
+     - 進入終態後收到任何決定一律拒收並寫稽核。
      - Client 以 `expires_at - server_now` 計算相對倒數（抵抗裝置時鐘偏差），並於**剩餘 3 秒**提前鎖定按鈕防網路延遲誤觸。
    - **預設逾時策略**：退回電腦端由真人處理（`auto_deny_on_timeout: false`），不自動放行、亦不擅自中斷 worker。
 
@@ -940,9 +944,9 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
 
 | 方法 | 路徑 | 權限 | 說明 |
 |---|---|---|---|
-| `POST` | `/api/approvals` | loopback + `relay_token` | Coordinator 註冊一筆新的待批核請求；Server 以密碼學亂數產生不可猜測之 `approval_ref`（32 hex）、依第 13.3 節計算 `content_sha256`、寫入稽核（`pending`）並立即向所有已驗證手機廣播 `approval_request` |
-| `GET` | `/api/approvals/{approval_ref}` | loopback + `relay_token` | 查詢該筆請求目前狀態（`pending` / `deny_requested` / `denied` / `expired` / `resolved_externally` / `delivery_failed`），支援選配 `?wait=1&timeout=25` 長輪詢等待手機決定或逾時 |
-| `POST` | `/api/approvals/{approval_ref}/resolved` | loopback + `relay_token` | Coordinator 回報電腦端已先行處理，或回報執行 `orca orchestration deny` 後的最終結果（`denied` / `already_resolved` / `delivery_failed`），Server 更新狀態、補寫稽核並廣播 `approval_resolved` |
+| `POST` | `/api/approvals` | loopback + `relay_token` | Coordinator（或本機橋接腳本）註冊一筆新的待批核請求；可選帶入 `source_approval_id`（僅存於本機記憶體與本機稽核 `approvals.jsonl`，嚴禁經 WS 外送）；Server 產生 32 hex `approval_ref`、計算 `content_sha256`、寫入稽核（`event: "created"`, `outcome: "pending"`）並立即向所有已驗證手機廣播 `approval_request` |
+| `GET` | `/api/approvals/{approval_ref}` | loopback + `relay_token` | 查詢該筆請求目前狀態（`pending` / `deny_requested` / `denied` / `expired` / `already_resolved` / `delivery_failed`），支援選配 `?wait=1&timeout=25` 長輪詢；**一旦狀態離開 `pending`（進入 `deny_requested` 或任何終態）即立即喚醒返回** |
+| `POST` | `/api/approvals/{approval_ref}/resolved` | loopback + `relay_token` | Coordinator 回報電腦端已先行處理，或回報執行真實 `orca orchestration deny` 後的最終結果（合法 `outcome`：`denied` / `already_resolved` / `delivery_failed` / `expired`）。套用 **CAS 狀態守衛**（見下節） |
 
 #### `POST /api/approvals` 請求與回應範例
 
@@ -952,6 +956,7 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
   "agent": "antigravity",
   "session_label": "desk-console-worker",
   "dispatch_ref": "ctx_example",
+  "source_approval_id": "legacy:antigravity:example-local-only",
   "kind": "command",
   "title": "Run adb install -r",
   "full_content": "adb install -r build/app/outputs/flutter-apk/app-debug.apk",
@@ -959,6 +964,8 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
   "ttl_seconds": 60
 }
 ```
+
+- `source_approval_id`（選填，string \| null）：僅供電腦本機稽核與跨路徑去重關聯使用，**嚴格禁止**放進 `approval_request` 或任何對外 WebSocket 訊息。若記憶體中已存在相同 `source_approval_id` 的紀錄（例如已由 `pc-agent` 內建唯讀觀察者搶先建立並推送），`POST /api/approvals` **不會建立重複紀錄、亦不重複廣播 WS `approval_request`**，而是回傳既有 `approval_ref` 並標示 `reused_existing: true`、`notified_clients: 0` 與目前 `status`／`outcome`。
 
 成功回應（`200 OK`）：
 
@@ -969,9 +976,25 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
   "content_sha256": "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8",
   "created_at": "2026-12-31T12:00:00Z",
   "expires_at": "2026-12-31T12:01:00Z",
-  "notified_clients": 1
+  "notified_clients": 1,
+  "reused_existing": false,
+  "status": "pending",
+  "outcome": null
 }
 ```
+
+#### 方案 A+C 混合架構（唯讀觀察者秒推＋Coordinator 真實身分拒絕）
+
+- **唯讀背景觀察者（`pc-agent/orca_watcher.py`）**：僅在有已驗證手機連線（`connected_clients > 0`）時，每 1 秒於背景執行緒呼叫唯讀 `orca orchestration inbox --limit 20 --full --json`（`shell=False`、啟動時建立基準線絕不重播歷史舊請求、失敗採 2s→30s 指數退避）。偵測到新 `open` escalation 即立刻建立紀錄並推播手機（1–2 秒內跳出遮罩）；偵測到電腦端 `worker-chat` 先行回答（`state: "answered"`）即立刻轉 `already_resolved` 並廣播鎖定關閉手機卡片。觀察者**嚴格唯讀，絕不執行 `orca orchestration deny`／`approve` 或偽造 `--from`**。
+- **Coordinator 接手拒絕（`relay_bridge.py`）**：Coordinator 收到 escalation 後呼叫 `relay_bridge.py forward`，透過 `source_approval_id` 跨路徑重用觀察者既有 `approval_ref`（`reused_existing: true`）：若 `status == "deny_requested"` 立即以自身真實身分執行 `orca orchestration deny` 並回報 `/resolved(denied)`；若 `status == "pending"` 則啟動 `wait` 長輪詢等待手機操作。若觀察者看到 `outcome.by != "worker-chat"` 且紀錄已為 `deny_requested`，不會搶先改寫為 `already_resolved`，確保 coordinator 的 `/resolved(denied)` 正常完成終態廣播。
+
+#### `POST /api/approvals/{approval_ref}/resolved` CAS 狀態守衛規則
+
+- **合法 `outcome`**：`"denied"`、`"already_resolved"`、`"delivery_failed"`、`"expired"`（其餘值一律回傳 HTTP `400 Bad Request`）。
+- **狀態轉換守衛（Compare-And-Swap）**：
+  1. 若目前狀態為 **`pending`** 或 **`deny_requested`**：允許轉入該終態，設定 `resolved_at`、喚醒所有等待者、寫入稽核（`denied` 寫 `event: "denied"`、`already_resolved` 寫 `event: "already_resolved"`、`expired` 寫 `event: "expired"`、`delivery_failed` 於原狀態為 `deny_requested` 時寫 `event: "deny_failed"` 否則寫 `event: "delivery_failed"`），並廣播 `approval_resolved`。回傳 `200 OK`（`idempotent: false`）。
+  2. 若目前已處於**相同終態**（`record.outcome == outcome`）：冪等回傳 **`200 OK`**（`idempotent: true`、`notified_clients: 0`），**不覆蓋既有 `resolved_at`、不重複廣播 `approval_resolved`**。
+  3. 若目前已處於**不同終態**（`record.outcome != outcome`）：拒絕覆寫，回傳 **`409 Conflict`**（`{"detail": "..."}`），保留既有終態不變。
 
 ### 13.3 `content_sha256` 規範化雜湊演算法（雙端強制一致）
 
@@ -1046,6 +1069,21 @@ content_sha256 = hashlib.sha256(buf).hexdigest()  # 64-char lowercase hex
 | `expires_at` | string | 是 | 逾時失效時間（ISO-8601 UTC） |
 | `server_now` | string | 是 | Server 推送當下時間（ISO-8601 UTC），供 Client 計算無時鐘偏差之相對倒數 |
 
+#### `approval_displayed`（Client → Server，僅限已驗證連線，排隊顯示計時啟動）
+
+```json
+{
+  "type": "approval_displayed",
+  "approval_ref": "7f3d2b908c1a4f129a3b1234567890ab"
+}
+```
+
+- **用途**：當同時有多筆批核請求排隊時（建立新請求時已存在其他 `pending` 或 `deny_requested` 請求），排隊中的請求尚未立即進入單筆 TTL 倒數；當手機將該筆排隊請求切至前景顯示遮罩時，發送一次 `approval_displayed` 通知後端啟動倒數。
+- **單次啟動與防濫用**：
+  - 後端對處於排隊中（`displayed_activated == false`）的 `pending` 請求，**一次性**將到期時間重設為 `now + ttl_seconds`（不扣除排隊等待時間）並寫入稽核事件 `event: "displayed_activated"`；無須回覆額外 WS 訊息。
+  - 若該筆已啟動顯示計時（`displayed_activated == true`）、狀態非 `pending` 或 `approval_ref` 不存在／格式無效，後端皆靜默視為 **no-op**，**嚴禁重複送出以無限展延 TTL**。
+  - **排隊安全上限（Fail-Closed）**：尚未顯示的排隊請求仍受後端最大排隊上限 `max_queue_wait_seconds = ttl_seconds * 3`（預設 `180` 秒）保護；即使手機離線或未送出 `approval_displayed`，超時後仍自動轉為 `expired` 並寫稽核。
+
 #### `approval_decision`（Client → Server，僅限已驗證連線）
 
 ```json
@@ -1067,19 +1105,35 @@ content_sha256 = hashlib.sha256(buf).hexdigest()  # 64-char lowercase hex
   "request_id": "550e8400-e29b-41d4-a716-446655440123",
   "approval_ref": "7f3d2b90-8c1a-4f12-9a3b-1234567890ab",
   "ok": true,
-  "outcome": "denied",
-  "message": "Deny decision recorded and forwarded"
+  "outcome": "deny_requested",
+  "message": "拒絕請求已送交電腦端執行，等待電腦端確認"
 }
 ```
 
 - `outcome` 枚舉值：
-  - `"denied"`：已成功受理並轉交拒絕決定（或已確認完成拒絕）
+  - `"deny_requested"`：手機端合法拒絕請求已受理並轉交電腦端執行（中間態；尚未進入終態，不廣播 `approval_resolved`，待電腦端真正完成 `orca orchestration deny` 並呼叫 `/resolved` 後才廣播最終結果）
+  - `"denied"`：已確認完成拒絕（終態，對應 `approval_resolved`）
   - `"expired"`：請求已逾時失效，不可再批
-  - `"already_resolved"`：請求已在電腦端或其他連線處理完畢
+  - `"already_resolved"`：請求已處於 `deny_requested` 或已在電腦端／其他連線處理完畢
   - `"allow_disabled"`：階段 A 停用 Allow，強制拒收
   - `"invalid_hash"`：`content_sha256` 與原請求不符，拒收
-  - `"delivery_failed"`：無法送達 coordinator／Orca（fail-closed：絕不放行，請回電腦端處理）
+  - `"delivery_failed"`：無法送達 coordinator／Orca，或 `deny_requested` 逾時未獲電腦端確認（fail-closed：絕不放行、絕不假裝已拒絕，請回電腦端處理）
   - `"unknown_ref"`：無效或不存在的 `approval_ref`
+
+#### 兩階段拒絕狀態機總覽（禁止假裝已拒絕）
+
+1. **階段一（受理拒絕請求）**：手機送 `approval_decision { decision: "deny", content_sha256 }` → 後端驗證通過後由 `pending` 轉入中間態 **`deny_requested`**（`decision = "deny"`, `outcome = "deny_requested"`, `resolved_at = null`），寫稽核 `event: "deny_requested"`，僅回覆請求端 `approval_result(ok=true, outcome="deny_requested")`，**不廣播 `approval_resolved`**，並立即喚醒 `GET /api/approvals/{ref}?wait=1` 回傳 `status: "deny_requested"`。
+2. **階段二（電腦端真實執行並結案）**：Coordinator 以自身真實身分執行 `orca orchestration deny` 後呼叫 `POST /api/approvals/{ref}/resolved`：
+   - 成功 → `outcome: "denied"` → 轉終態 `denied`、寫稽核 `event: "denied"`、廣播 `approval_resolved(outcome="denied")`。
+   - 失敗（忙碌／額度不足／CLI 非 0／wait 異常）→ `outcome: "delivery_failed"` → 轉終態 `delivery_failed`、寫稽核 `event: "deny_failed"`（由 `deny_requested` 轉入）或 `event: "delivery_failed"`（由 `pending` 轉入）、廣播 `approval_resolved(outcome="delivery_failed")`。
+   - 電腦端已先回答 → `outcome: "already_resolved"` → 轉終態 `already_resolved`、寫稽核 `event: "already_resolved"`、廣播 `approval_resolved(outcome="already_resolved")`。
+   - TTL 逾時：`pending` 逾時 → `expired`（稽核 `expired`、廣播 `expired`）；`deny_requested` 進入後提供 60 秒執行緩衝窗（`max(原到期時間, now + 60s)`）防晚按競態，超過緩衝窗仍未完成 → `delivery_failed`（`message` 提示電腦端未於時限內完成拒絕，稽核 `deny_failed`、廣播 `delivery_failed`）。
+
+#### 重連對帳欄位（`welcome.pending_approval_refs`）
+
+- 驗證通過後下發的 `welcome` 訊息包含 `pending_approval_refs: string[]`，列出 Server 目前所有處於 `pending` 或 `deny_requested` 的 `approval_ref`。
+- 手機端斷線重連收到 `welcome` 時，凡本機暫存中不在 `pending_approval_refs` 內的殘留批核卡片應立即鎖定為已結案狀態。
+- Server 隨後補送之 `approval_request` **僅補送仍為 `pending` 者**，不將已處於 `deny_requested` 的請求重送成可再按的 `pending`。
 
 #### `approval_resolved`（Server → 所有已驗證 Client 廣播）
 
@@ -1098,19 +1152,21 @@ content_sha256 = hashlib.sha256(buf).hexdigest()  # 64-char lowercase hex
 | 失敗情境 | 後端行為 | 手機端顯示 | 是否可能誤放行 |
 |---|---|---|---|
 | 本機未授權程式呼叫 `/api/approvals*` | 無正確 `relay_token` 一律拒收 `401`（非 loopback 回 `403`） | 不受影響（絕不會收到偽造通知） | **不可能** |
-| 請求超過 60 秒逾時 | 標記 `expired`、寫稽核、廣播 `approval_resolved`、拒收後續決定並寫稽核 | 按鈕提前 3 秒鎖死，顯示「已逾時失效，請於電腦處理」 | **不可能**（退回電腦端） |
-| 同一筆請求被重複送出決定 | 立即拒收 `already_resolved`（或 `expired`）並寫入稽核紀錄 | 卡片維持鎖死，提示「此請求已處理完成」 | **不可能**（單次決定） |
-| 電腦端已先按 Allow/Deny | Coordinator 呼叫 `/resolved` 廣播 `already_resolved` 並寫稽核 | 卡片鎖死並提示「已在電腦端處理」 | **不可能**（先答先贏） |
-| 手機 WebSocket 斷線 | 不做任何動作 | 立即灰顯鎖死按鈕，顯示「連線中斷，此請求不會被允許」 | **不可能** |
+| `pending` 請求超過 60 秒逾時 | 標記 `expired`、寫稽核 `expired`、廣播 `approval_resolved(expired)`、拒收後續決定並寫稽核 | 按鈕提前 3 秒鎖死，顯示「已逾時失效，請於電腦處理」 | **不可能**（退回電腦端） |
+| `deny_requested` 逾時未獲電腦端確認 | 標記 `delivery_failed`、寫稽核 `deny_failed`、廣播 `approval_resolved(delivery_failed)`（絕不假裝已拒絕） | 顯示「電腦端未於時限內完成拒絕，請直接於電腦端處理」 | **不可能**（退回電腦端） |
+| 同一筆請求被重複送出決定（含已為 `deny_requested`） | 立即拒收 `already_resolved`（或已過期回 `expired`）並寫入稽核紀錄 | 卡片維持鎖死，提示「此請求已處理完成」 | **不可能**（單次決定） |
+| `/resolved` 重複或衝突呼叫 | 相同終態冪等回 `200`（不重播、不改 `resolved_at`）；不同終態回 `409 Conflict` 不覆寫 | 維持首次確認之終態 | **不可能**（CAS 鎖定） |
+| 電腦端已先按 Allow/Deny | Coordinator 呼叫 `/resolved(already_resolved)` 廣播 `already_resolved` 並寫稽核 | 卡片鎖死並提示「已在電腦端處理」 | **不可能**（先答先贏） |
+| 手機 WebSocket 斷線／重連 | 不做任何動作；重連時 `welcome.pending_approval_refs` 協助對帳並僅補送 `pending` | 斷線立即灰顯鎖死；重連後依 `pending_approval_refs` 鎖定已結案卡片 | **不可能** |
 | 手機送出 `"allow"` | 後端強制拒收 `allow_disabled` 並寫入稽核 | 階段 A 介面不提供 Allow 按鈕 | **不可能** |
-| Coordinator 離線或 `orca deny` 失敗 | 回傳 `delivery_failed`、寫入稽核 | 顯示「送回失敗，請至電腦確認（不會自動允許）」 | **不可能**（Orca 原生 fail-closed） |
+| Coordinator 離線、wait 異常或 `orca deny` 失敗 | 呼叫 `/resolved(delivery_failed)` 寫入稽核 `deny_failed` 並廣播 `delivery_failed` | 顯示「送回失敗，請至電腦確認（不會自動允許）」 | **不可能**（Orca 原生 fail-closed） |
 | `content_sha256` 驗證失敗（手機端或後端） | 後端拒收 `invalid_hash` 並寫入稽核 | **手機端於收到時即驗證，失敗立刻鎖死按鈕並顯示警告** | **不可能** |
 
 ### 13.6 本機稽核紀錄（Audit Log）
 
 - 儲存位置：`pc-agent/audit/approvals.jsonl`（已加入 `.gitignore` 並納入 push 前安全 preflight 掃描，**嚴禁進入 git**）。
-- 寫入格式：每筆事件一行 UTF-8 JSON（append-only，涵蓋建立、拒絕、重複決定拒收、allow_disabled 拒收、invalid_hash 拒收、逾時失效、外部已處理與送回失敗），欄位包含：`timestamp`（ISO-8601 UTC）、`approval_ref`、`source`、`agent`、`dispatch_ref`、`kind`、`full_content`、`content_sha256`、`decision`、`outcome`、`client_ip`、`error_summary`。
-- **嚴禁記錄**：`server.token`、`approvals.relay_token`、Orca 原始 `approval_id` 或任何帳號憑證。
+- 寫入格式：每筆事件一行 UTF-8 JSON（append-only，涵蓋建立、受理拒絕請求 `deny_requested`、確認拒絕 `denied`、拒絕失敗 `deny_failed`、重複決定拒收、allow_disabled 拒收、invalid_hash 拒收、逾時失效、外部已處理與送回失敗），欄位包含：`timestamp`（ISO-8601 UTC）、`event`、`prev_status`、`status`、`approval_ref`、`source_approval_id`（選填，僅留存本機稽核不外送 WS）、`source`、`agent`、`dispatch_ref`、`kind`、`full_content`、`content_sha256`、`decision`、`outcome`、`reason`、`message`、`client_ip`、`error_summary`。
+- **嚴禁記錄與外洩**：`server.token`、`approvals.relay_token` 或任何帳號憑證嚴禁寫入稽核檔、狀態檔、日誌或 stdout/stderr（寫入前皆經 redact 防護）；`source_approval_id` 僅允許存在於本機 `approvals.jsonl` 與本機 `relay_bridge_state.json`，嚴禁送往手機端 WebSocket。
 
 ### 13.7 手機端 UI 規範（vivo Y27 橫屏 800×450–1280×720）
 

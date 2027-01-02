@@ -15,6 +15,7 @@ abstract final class ProtocolConstants {
 /// Standard `approval_result.outcome` and `approval_resolved.outcome` values
 /// from `shared/protocol.md` §13.4 (Protocol v0.8).
 abstract final class ApprovalOutcome {
+  static const String denyRequested = 'deny_requested';
   static const String denied = 'denied';
   static const String expired = 'expired';
   static const String alreadyResolved = 'already_resolved';
@@ -22,6 +23,20 @@ abstract final class ApprovalOutcome {
   static const String invalidHash = 'invalid_hash';
   static const String deliveryFailed = 'delivery_failed';
   static const String unknownRef = 'unknown_ref';
+
+  /// Returns `false` only for the intermediate `deny_requested` state;
+  /// all other known and unknown outcomes are treated as terminal (fail-closed).
+  static bool isTerminalOutcome(String outcome) => outcome != denyRequested;
+
+  /// Returns `true` for failure outcomes (`delivery_failed`, `invalid_hash`,
+  /// `allow_disabled`, `unknown_ref`) and any unknown outcome outside
+  /// `denied` / `expired` / `already_resolved` / `deny_requested` (fail-closed).
+  static bool isFailureOutcome(String outcome) {
+    return switch (outcome) {
+      denied || expired || alreadyResolved || denyRequested => false,
+      _ => true,
+    };
+  }
 }
 
 /// Standard `action_result.error_code` and `agy_usage_refresh_result.error_code`
@@ -1170,6 +1185,7 @@ class WelcomeMessage extends ProtocolMessage {
     required this.buttons,
     this.theme,
     this.message,
+    this.pendingApprovalRefs,
   });
 
   final bool ok;
@@ -1178,6 +1194,11 @@ class WelcomeMessage extends ProtocolMessage {
   final List<ConsoleButton> buttons;
   final ConsoleThemeConfig? theme;
   final String? message;
+
+  /// Active approval refs (`pending` or `deny_requested`) reported by v0.8+
+  /// servers for reconnect reconciliation, or `null` when omitted by older
+  /// servers.
+  final List<String>? pendingApprovalRefs;
 
   @override
   String get type => 'welcome';
@@ -1191,6 +1212,8 @@ class WelcomeMessage extends ProtocolMessage {
         'buttons': buttons.map((b) => b.toJson()).toList(growable: false),
         if (theme != null) 'theme': theme!.toJson(),
         if (message != null) 'message': message,
+        if (pendingApprovalRefs != null)
+          'pending_approval_refs': pendingApprovalRefs,
       };
 
   static WelcomeMessage? tryFromJson(Map<String, Object?> json) {
@@ -1204,6 +1227,21 @@ class WelcomeMessage extends ProtocolMessage {
     final message = _asString(json['message']);
     final theme = ConsoleThemeConfig.tryFromJson(json['theme']);
 
+    List<String>? pendingApprovalRefs;
+    final rawPendingRefs = json['pending_approval_refs'];
+    if (rawPendingRefs is List) {
+      final parsedRefs = <String>[];
+      for (final item in rawPendingRefs) {
+        if (item is String) {
+          final trimmed = item.trim();
+          if (trimmed.isNotEmpty) {
+            parsedRefs.add(trimmed);
+          }
+        }
+      }
+      pendingApprovalRefs = List<String>.unmodifiable(parsedRefs);
+    }
+
     return WelcomeMessage(
       ok: ok,
       serverVersion: serverVersion,
@@ -1211,6 +1249,7 @@ class WelcomeMessage extends ProtocolMessage {
       buttons: _parseButtonList(json['buttons']),
       theme: theme,
       message: message,
+      pendingApprovalRefs: pendingApprovalRefs,
     );
   }
 }
@@ -1600,6 +1639,47 @@ class ApprovalRequestMessage extends ProtocolMessage {
       );
 }
 
+/// Client -> Server notification sent once when an approval card becomes the
+/// active foreground overlay (`type: "approval_displayed"`, Protocol v0.8).
+///
+/// Allows the PC backend to anchor the approval's full TTL countdown from the
+/// instant the user actually sees it rather than deducting queue wait time.
+@immutable
+class ApprovalDisplayedMessage extends ProtocolMessage {
+  const ApprovalDisplayedMessage({
+    required this.approvalRef,
+  });
+
+  final String approvalRef;
+
+  @override
+  String get type => 'approval_displayed';
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+        'type': type,
+        'approval_ref': approvalRef,
+      };
+
+  static ApprovalDisplayedMessage? tryFromJson(Map<String, Object?> json) {
+    final approvalRef = _asNonEmptyString(json['approval_ref']);
+    if (approvalRef == null) {
+      return null;
+    }
+    return ApprovalDisplayedMessage(approvalRef: approvalRef);
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is ApprovalDisplayedMessage &&
+        other.approvalRef == approvalRef;
+  }
+
+  @override
+  int get hashCode => approvalRef.hashCode;
+}
+
 /// Client -> Server Stage A deny-only approval decision
 /// (`type: "approval_decision"`, Protocol v0.8 §13.4).
 ///
@@ -1878,6 +1958,7 @@ abstract final class ProtocolParser {
           map,
           receivedAt: (now ?? DateTime.now)(),
         ),
+      'approval_displayed' => ApprovalDisplayedMessage.tryFromJson(map),
       'approval_decision' => ApprovalDecisionMessage.tryFromJson(map),
       'approval_result' => ApprovalResultMessage.tryFromJson(map),
       'approval_resolved' => ApprovalResolvedMessage.tryFromJson(map),

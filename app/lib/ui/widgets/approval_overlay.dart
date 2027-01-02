@@ -78,26 +78,63 @@ class _ApprovalOverlayState extends State<ApprovalOverlay> {
         final remaining = item.remainingAt(now);
         final remainingSeconds = item.remainingSecondsAt(now);
         final totalTtlMs = request.totalTtl.inMilliseconds;
-        final progress = (totalTtlMs > 0 && !item.isExpiredAt(now))
+        final isExpired = item.isExpiredAt(now);
+        final isNearExpiryLocked = item.isNearExpiryLockedAt(now);
+        final isWarning = !item.isForwarding &&
+            !item.isResolved &&
+            remaining <= ApprovalQueueItem.warningThreshold;
+        final isForwardingGrace = item.isForwarding && remainingSeconds <= 0;
+        final progress = (totalTtlMs > 0 && !isExpired)
             ? (remaining.inMilliseconds / totalTtlMs).clamp(0.0, 1.0)
             : 0.0;
 
-        final isExpired = item.isExpiredAt(now);
-        final isNearExpiryLocked = item.isNearExpiryLockedAt(now);
-        final isWarning = remaining <= ApprovalQueueItem.warningThreshold;
         final canDeny = item.canDeny(isConnected: isConnected, now: now);
         final canDismiss = item.canDismiss(isConnected: isConnected, now: now);
+        final isFailureTerminal = item.isUnknownResult ||
+            (item.isResolved &&
+                item.outcome != null &&
+                ApprovalOutcome.isFailureOutcome(item.outcome!));
+        final isDeniedTerminal =
+            item.isResolved && item.outcome == ApprovalOutcome.denied;
 
-        final countdownColor =
-            (!item.hashValid || isExpired || isNearExpiryLocked)
-                ? DarkGlassPalette.failureGlow
-                : (isWarning
-                    ? DarkGlassPalette.warningGlow
-                    : widget.accentColor);
-
-        final cardAccent = !item.hashValid || !isConnected
+        final countdownColor = !item.hashValid || isFailureTerminal
             ? DarkGlassPalette.failureGlow
-            : (isWarning ? DarkGlassPalette.warningGlow : widget.accentColor);
+            : isDeniedTerminal
+                ? DarkGlassPalette.successGlow
+                : item.isForwarding
+                    ? widget.accentColor
+                    : isExpired
+                        ? DarkGlassPalette.warningGlow
+                        : isNearExpiryLocked
+                            ? DarkGlassPalette.failureGlow
+                            : (isWarning
+                                ? DarkGlassPalette.warningGlow
+                                : widget.accentColor);
+
+        final cardAccent = !item.hashValid || !isConnected || isFailureTerminal
+            ? DarkGlassPalette.failureGlow
+            : ((isWarning || isExpired)
+                ? DarkGlassPalette.warningGlow
+                : widget.accentColor);
+
+        final String countdownLabel;
+        if (isForwardingGrace) {
+          countdownLabel = '等待執行…';
+        } else if (isDeniedTerminal && remainingSeconds <= 0) {
+          countdownLabel = '已拒絕';
+        } else if (item.isResolved &&
+            item.outcome == ApprovalOutcome.alreadyResolved &&
+            remainingSeconds <= 0) {
+          countdownLabel = '已處理';
+        } else if (item.isUnknownResult && remainingSeconds <= 0) {
+          countdownLabel = '結果不明';
+        } else if (isFailureTerminal && remainingSeconds <= 0) {
+          countdownLabel = '未能拒絕';
+        } else if (isExpired) {
+          countdownLabel = '已逾時';
+        } else {
+          countdownLabel = '剩餘 ${remainingSeconds}s';
+        }
 
         return KeyedSubtree(
           key: const Key('approval_overlay_root'),
@@ -130,9 +167,8 @@ class _ApprovalOverlayState extends State<ApprovalOverlay> {
                         _buildTopInfoBar(
                           item: item,
                           queueLength: queue.length,
-                          remainingSeconds: remainingSeconds,
-                          isExpired: isExpired,
-                          progress: progress,
+                          countdownLabel: countdownLabel,
+                          progress: isForwardingGrace ? null : progress,
                           countdownColor: countdownColor,
                         ),
                         const SizedBox(height: 8),
@@ -169,9 +205,8 @@ class _ApprovalOverlayState extends State<ApprovalOverlay> {
   Widget _buildTopInfoBar({
     required ApprovalQueueItem item,
     required int queueLength,
-    required int remainingSeconds,
-    required bool isExpired,
-    required double progress,
+    required String countdownLabel,
+    required double? progress,
     required Color countdownColor,
   }) {
     final request = item.request;
@@ -222,7 +257,7 @@ class _ApprovalOverlayState extends State<ApprovalOverlay> {
             crossAxisAlignment: CrossAxisAlignment.end,
             children: <Widget>[
               Text(
-                isExpired ? '已逾時' : '剩餘 ${remainingSeconds}s',
+                countdownLabel,
                 key: const Key('approval_countdown_text'),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
@@ -361,27 +396,53 @@ class _ApprovalOverlayState extends State<ApprovalOverlay> {
     required bool isExpired,
     required bool isNearExpiryLocked,
   }) {
+    if (item.isForwarding) {
+      return _BannerData(
+        icon: Icons.hourglass_top_rounded,
+        color: widget.accentColor,
+        text: item.statusMessage ?? '已送出，等待電腦端執行拒絕…',
+      );
+    }
     if (item.isUnknownResult) {
-      return const _BannerData(
-        icon: Icons.help_outline_rounded,
-        color: DarkGlassPalette.warningGlow,
-        text: '結果不明，請至電腦確認',
+      return _BannerData(
+        icon: Icons.error_outline_rounded,
+        color: DarkGlassPalette.failureGlow,
+        text: item.statusMessage ?? '結果不明，請至電腦確認',
       );
     }
     if (item.isResolved) {
-      final isDenied = item.outcome == ApprovalOutcome.denied;
+      final outcome = item.outcome ?? '';
+      if (outcome == ApprovalOutcome.denied) {
+        return _BannerData(
+          icon: Icons.block_rounded,
+          color: DarkGlassPalette.successGlow,
+          text: item.statusMessage ?? '已拒絕此請求',
+        );
+      }
+      if (outcome == ApprovalOutcome.alreadyResolved) {
+        return _BannerData(
+          icon: Icons.info_outline_rounded,
+          color: DarkGlassPalette.warningGlow,
+          text: item.statusMessage ?? '此請求已在電腦端處理',
+        );
+      }
+      if (outcome == ApprovalOutcome.expired) {
+        return _BannerData(
+          icon: Icons.timer_off_rounded,
+          color: DarkGlassPalette.warningGlow,
+          text: item.statusMessage ?? '已逾時失效，請於電腦處理',
+        );
+      }
       return _BannerData(
-        icon: isDenied ? Icons.block_rounded : Icons.info_outline_rounded,
-        color: isDenied
-            ? DarkGlassPalette.successGlow
-            : DarkGlassPalette.warningGlow,
-        text: item.statusMessage ?? '此請求已結束，請於電腦確認',
+        icon: Icons.error_outline_rounded,
+        color: DarkGlassPalette.failureGlow,
+        text: item.statusMessage ?? '未能替你拒絕，請直接於電腦端處理（不會自動允許）',
       );
     }
     if (isExpired) {
       return const _BannerData(
         icon: Icons.timer_off_rounded,
-        color: DarkGlassPalette.failureGlow,
+        color: DarkGlassPalette.warningGlow,
         text: '已逾時失效，請於電腦處理',
       );
     }
@@ -542,7 +603,7 @@ class _ApprovalOverlayState extends State<ApprovalOverlay> {
               borderRadius: BorderRadius.circular(12),
             ),
           ),
-          icon: item.isSending
+          icon: (item.isSending || item.isForwarding)
               ? const SizedBox(
                   width: 16,
                   height: 16,
@@ -553,7 +614,9 @@ class _ApprovalOverlayState extends State<ApprovalOverlay> {
                 )
               : const Icon(Icons.block_rounded, size: 18),
           label: Text(
-            item.isSending ? '傳送中...' : '拒絕（Deny）',
+            item.isSending
+                ? '傳送中...'
+                : (item.isForwarding ? '等待電腦端執行…' : '拒絕（Deny）'),
             style: const TextStyle(
               fontSize: 13.5,
               fontWeight: FontWeight.w700,

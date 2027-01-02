@@ -1316,5 +1316,165 @@ void main() {
         isTrue,
       );
     });
+
+    test(
+        'ApprovalOutcome helpers classify deny_requested, terminal, and failure outcomes fail-closed',
+        () {
+      expect(ApprovalOutcome.denyRequested, 'deny_requested');
+
+      // isTerminalOutcome: only deny_requested is non-terminal; all known & unknown are terminal.
+      expect(
+        ApprovalOutcome.isTerminalOutcome(ApprovalOutcome.denyRequested),
+        isFalse,
+      );
+      expect(
+        ApprovalOutcome.isTerminalOutcome(ApprovalOutcome.denied),
+        isTrue,
+      );
+      expect(
+        ApprovalOutcome.isTerminalOutcome(ApprovalOutcome.expired),
+        isTrue,
+      );
+      expect(
+        ApprovalOutcome.isTerminalOutcome(ApprovalOutcome.alreadyResolved),
+        isTrue,
+      );
+      expect(
+        ApprovalOutcome.isTerminalOutcome(ApprovalOutcome.deliveryFailed),
+        isTrue,
+      );
+      expect(
+        ApprovalOutcome.isTerminalOutcome(ApprovalOutcome.invalidHash),
+        isTrue,
+      );
+      expect(
+        ApprovalOutcome.isTerminalOutcome(ApprovalOutcome.allowDisabled),
+        isTrue,
+      );
+      expect(
+        ApprovalOutcome.isTerminalOutcome(ApprovalOutcome.unknownRef),
+        isTrue,
+      );
+      expect(
+        ApprovalOutcome.isTerminalOutcome('future_unknown_outcome'),
+        isTrue,
+      );
+      expect(ApprovalOutcome.isTerminalOutcome(''), isTrue);
+
+      // isFailureOutcome: failures & unknown -> true; denied/expired/already_resolved/deny_requested -> false.
+      expect(
+        ApprovalOutcome.isFailureOutcome(ApprovalOutcome.deliveryFailed),
+        isTrue,
+      );
+      expect(
+        ApprovalOutcome.isFailureOutcome(ApprovalOutcome.invalidHash),
+        isTrue,
+      );
+      expect(
+        ApprovalOutcome.isFailureOutcome(ApprovalOutcome.allowDisabled),
+        isTrue,
+      );
+      expect(
+        ApprovalOutcome.isFailureOutcome(ApprovalOutcome.unknownRef),
+        isTrue,
+      );
+      expect(
+        ApprovalOutcome.isFailureOutcome('something_unknown'),
+        isTrue,
+      );
+      expect(ApprovalOutcome.isFailureOutcome(''), isTrue);
+
+      expect(
+        ApprovalOutcome.isFailureOutcome(ApprovalOutcome.denied),
+        isFalse,
+      );
+      expect(
+        ApprovalOutcome.isFailureOutcome(ApprovalOutcome.expired),
+        isFalse,
+      );
+      expect(
+        ApprovalOutcome.isFailureOutcome(ApprovalOutcome.alreadyResolved),
+        isFalse,
+      );
+      expect(
+        ApprovalOutcome.isFailureOutcome(ApprovalOutcome.denyRequested),
+        isFalse,
+      );
+    });
+
+    test(
+        'WelcomeMessage parses optional pending_approval_refs with backward compatibility',
+        () {
+      // Missing field -> null (legacy v0.2-v0.7 server).
+      final legacyRaw = jsonEncode(<String, Object?>{
+        'type': 'welcome',
+        'ok': true,
+        'server_version': '0.7.0',
+        'protocol_version': '0.7',
+        'buttons': const <Object?>[],
+      });
+      final legacy = ProtocolParser.parse(legacyRaw)! as WelcomeMessage;
+      expect(legacy.pendingApprovalRefs, isNull);
+      expect(legacy.toJson().containsKey('pending_approval_refs'), isFalse);
+
+      // Empty list -> non-null empty list (v0.8+ server with 0 active approvals).
+      final emptyRaw = jsonEncode(<String, Object?>{
+        'type': 'welcome',
+        'ok': true,
+        'server_version': '0.8.0',
+        'protocol_version': '0.8',
+        'buttons': const <Object?>[],
+        'pending_approval_refs': const <String>[],
+      });
+      final empty = ProtocolParser.parse(emptyRaw)! as WelcomeMessage;
+      expect(empty.pendingApprovalRefs, isNotNull);
+      expect(empty.pendingApprovalRefs, isEmpty);
+      expect(empty.toJson()['pending_approval_refs'], isEmpty);
+
+      // Populated list trims strings and ignores empty/non-string entries.
+      final activeRaw = jsonEncode(<String, Object?>{
+        'type': 'welcome',
+        'ok': true,
+        'server_version': '0.8.0',
+        'protocol_version': '0.8',
+        'buttons': const <Object?>[],
+        'pending_approval_refs': <Object?>[
+          ' ref-aaa ',
+          '',
+          '   ',
+          42,
+          'ref-bbb',
+        ],
+      });
+      final active = ProtocolParser.parse(activeRaw)! as WelcomeMessage;
+      expect(active.pendingApprovalRefs, <String>['ref-aaa', 'ref-bbb']);
+      final reparsed =
+          ProtocolParser.parse(active.toJsonString())! as WelcomeMessage;
+      expect(reparsed.pendingApprovalRefs, <String>['ref-aaa', 'ref-bbb']);
+    });
+
+    test(
+        'ApprovalDisplayedMessage encodes and parses exact v0.8 JSON payload',
+        () {
+      const msg = ApprovalDisplayedMessage(approvalRef: 'ref-display-01');
+      final decoded = jsonDecode(msg.toJsonString()) as Map<String, dynamic>;
+      expect(decoded, <String, Object?>{
+        'type': 'approval_displayed',
+        'approval_ref': 'ref-display-01',
+      });
+
+      final parsed = ProtocolParser.parse(msg.toJsonString());
+      expect(parsed, isA<ApprovalDisplayedMessage>());
+      expect(parsed, equals(msg));
+
+      // Missing or empty approval_ref returns null safely.
+      expect(ProtocolParser.parse('{"type":"approval_displayed"}'), isNull);
+      expect(
+        ProtocolParser.parse(
+          '{"type":"approval_displayed","approval_ref":""}',
+        ),
+        isNull,
+      );
+    });
   });
 }

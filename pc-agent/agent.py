@@ -29,6 +29,7 @@ from actions import ActionExecutor, clean_path_target, validate_action_url
 from ai_sessions import AiSessionCollector
 from agy_usage import AgyUsageCache
 from approvals import (
+    ApprovalConflictError,
     ApprovalStore,
     DEFAULT_AUDIT_LOG_PATH,
     DEFAULT_TTL_SECONDS,
@@ -48,6 +49,7 @@ from icons import (
     save_icon_bytes,
 )
 from metrics import MetricsCollector
+from orca_watcher import OrcaInboxWatcher
 
 BASE_DIR = Path(__file__).resolve().parent
 ADMIN_DIR = (BASE_DIR.parent / "admin").resolve()
@@ -727,6 +729,8 @@ def create_app(
     approval_store: ApprovalStore | None = None,
     audit_log_path: Path | None = None,
     approval_expiry_interval: float = 1.0,
+    orca_watcher: OrcaInboxWatcher | None = None,
+    enable_orca_watcher: bool = False,
 ) -> FastAPI:
     # Ensure in-memory config fields are normalized even for minimal test configs.
     server = dict(config.get("server") or {})
@@ -778,6 +782,16 @@ def create_app(
         )
     )
     expiry_interval = max(0.01, float(approval_expiry_interval))
+    if orca_watcher is not None:
+        active_orca_watcher: OrcaInboxWatcher | None = orca_watcher
+    elif enable_orca_watcher:
+        active_orca_watcher = OrcaInboxWatcher(
+            store,
+            ttl_seconds=approvals_cfg["ttl_seconds"],
+            redacted_secrets=_current_secrets,
+        )
+    else:
+        active_orca_watcher = None
 
     action_executor = executor or ActionExecutor(config["buttons"])
     manager = ConnectionManager()
@@ -858,16 +872,45 @@ def create_app(
                 except Exception:
                     logger.exception("Error in background approvals expiry loop")
 
-        metrics_task = asyncio.create_task(_metrics_loop())
-        ai_sessions_task = asyncio.create_task(_ai_sessions_loop())
-        agy_usage_task = asyncio.create_task(_agy_usage_loop())
-        approvals_expiry_task = asyncio.create_task(_approvals_expiry_loop())
+        async def _orca_inbox_watcher_loop() -> None:
+            assert active_orca_watcher is not None
+            try:
+                await asyncio.to_thread(active_orca_watcher.initialize_baseline)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Error initializing background Orca inbox watcher baseline")
+
+            while True:
+                if len(manager.clients) == 0:
+                    await manager.wait_for_client()
+                    if len(manager.clients) == 0:
+                        continue
+                try:
+                    broadcasts = await asyncio.to_thread(active_orca_watcher.poll_once)
+                    if broadcasts and len(manager.clients) > 0:
+                        for msg in broadcasts:
+                            await manager.broadcast(msg)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Error in background Orca inbox watcher loop")
+                await asyncio.sleep(active_orca_watcher.current_interval)
+
+        bg_tasks = [
+            asyncio.create_task(_metrics_loop()),
+            asyncio.create_task(_ai_sessions_loop()),
+            asyncio.create_task(_agy_usage_loop()),
+            asyncio.create_task(_approvals_expiry_loop()),
+        ]
+        if active_orca_watcher is not None:
+            bg_tasks.append(asyncio.create_task(_orca_inbox_watcher_loop()))
         try:
             yield
         finally:
-            for bg_task in (metrics_task, ai_sessions_task, agy_usage_task, approvals_expiry_task):
+            for bg_task in bg_tasks:
                 bg_task.cancel()
-            for bg_task in (metrics_task, ai_sessions_task, agy_usage_task, approvals_expiry_task):
+            for bg_task in bg_tasks:
                 try:
                     await bg_task
                 except asyncio.CancelledError:
@@ -882,6 +925,7 @@ def create_app(
     app.state.agy_usage_cache = usage_cache
     app.state.icons_dir = resolved_icons_dir
     app.state.approval_store = store
+    app.state.orca_watcher = active_orca_watcher
 
     @app.get("/admin", include_in_schema=False)
     async def admin_redirect(request: Request) -> RedirectResponse:
@@ -1113,7 +1157,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="content_complete is required")
 
         try:
-            record, ws_payload = store.create_request(
+            created = store.create_approval(
                 source=payload.get("source"),
                 agent=payload.get("agent"),
                 session_label=payload.get("session_label"),
@@ -1122,12 +1166,19 @@ def create_app(
                 full_content=payload.get("full_content"),
                 content_complete=payload.get("content_complete"),
                 dispatch_ref=payload.get("dispatch_ref"),
+                source_approval_id=payload.get("source_approval_id"),
                 ttl_seconds=payload.get("ttl_seconds"),
             )
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        notified = await manager.broadcast(ws_payload)
+        if created.expired_broadcast is not None and manager.count > 0:
+            await manager.broadcast(created.expired_broadcast)
+
+        notified = 0
+        if not created.reused_existing and created.ws_request is not None:
+            notified = await manager.broadcast(created.ws_request)
+        record = created.record
         return {
             "ok": True,
             "approval_ref": record.approval_ref,
@@ -1135,6 +1186,9 @@ def create_app(
             "created_at": record.created_at,
             "expires_at": record.expires_at,
             "notified_clients": notified,
+            "reused_existing": created.reused_existing,
+            "status": record.status,
+            "outcome": record.outcome,
         }
 
     @app.get("/api/approvals/{approval_ref}")
@@ -1180,18 +1234,22 @@ def create_app(
             raise HTTPException(status_code=400, detail="Request body must be a JSON object")
 
         try:
-            record, resolved_broadcast = store.resolve_external(
+            record, resolved_broadcast, idempotent = store.resolve_external(
                 approval_ref=approval_ref,
                 outcome=payload.get("outcome"),
                 message=payload.get("message"),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ApprovalConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        if record is None or resolved_broadcast is None:
+        if record is None:
             raise HTTPException(status_code=404, detail="Approval request not found")
 
-        notified = await manager.broadcast(resolved_broadcast)
+        notified = 0
+        if not idempotent and resolved_broadcast is not None:
+            notified = await manager.broadcast(resolved_broadcast)
         return {
             "ok": True,
             "approval_ref": record.approval_ref,
@@ -1199,6 +1257,7 @@ def create_app(
             "outcome": record.outcome,
             "resolved_at": record.resolved_at,
             "notified_clients": notified,
+            "idempotent": idempotent,
         }
 
     @app.websocket("/ws")
@@ -1230,6 +1289,7 @@ def create_app(
 
             logger.info("Authenticated WebSocket hello")
             await manager.add(websocket)
+            active_approval_refs, pending_approvals, expired_broadcasts = store.get_pending_for_client()
             await websocket.send_json(
                 {
                     "type": "welcome",
@@ -1238,6 +1298,7 @@ def create_app(
                     "protocol_version": PROTOCOL_VERSION,
                     "buttons": _display_buttons(config["buttons"]),
                     "theme": config["theme"],
+                    "pending_approval_refs": active_approval_refs,
                 }
             )
             if not usage_cache.needs_auto_refresh():
@@ -1252,7 +1313,6 @@ def create_app(
                             manager.remove(websocket)
                 asyncio.create_task(initial_usage())
 
-            pending_approvals, expired_broadcasts = store.list_pending_ws_requests()
             for expired_msg in expired_broadcasts:
                 await manager.broadcast(expired_msg)
             for approval_msg in pending_approvals:
@@ -1329,6 +1389,10 @@ def create_app(
                         if not ok:
                             result["error_code"] = "REFRESH_FAILED"
                         await websocket.send_json(result)
+                elif message.get("type") == "approval_displayed":
+                    raw_ref = message.get("approval_ref")
+                    if isinstance(raw_ref, str) and raw_ref.strip():
+                        store.mark_displayed(raw_ref.strip())
                 elif message.get("type") == "approval_decision":
                     request_id = message.get("request_id") if isinstance(message.get("request_id"), str) else ""
                     approval_ref = (
@@ -1381,7 +1445,7 @@ def main() -> None:
     token = str(config["server"]["token"])
     print(f"PC agent LAN IPv4: {lan_ip}; listening on {host}:{port}; pairing token: {token}")
     print(f"Admin editor (localhost only): http://127.0.0.1:{port}/admin")
-    uvicorn.run(create_app(config), host=host, port=port)
+    uvicorn.run(create_app(config, enable_orca_watcher=True), host=host, port=port)
 
 
 if __name__ == "__main__":

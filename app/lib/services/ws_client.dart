@@ -56,6 +56,7 @@ class ActionFeedbackEvent {
 enum ApprovalItemStatus {
   pending,
   sending,
+  forwarding,
   resolved,
   unknownResult,
 }
@@ -72,6 +73,8 @@ class ApprovalQueueItem {
     this.statusMessage,
     this.resolvedAt,
     this.expiredLocally = false,
+    this.initialTtl,
+    this.displayedAt,
   });
 
   static const Duration warningThreshold = Duration(seconds: 10);
@@ -84,15 +87,38 @@ class ApprovalQueueItem {
   final String? statusMessage;
   final DateTime? resolvedAt;
   final bool expiredLocally;
+  final Duration? initialTtl;
+  final DateTime? displayedAt;
 
   String get approvalRef => request.approvalRef;
   bool get hashValid => request.hashValid;
   bool get isPending => status == ApprovalItemStatus.pending;
   bool get isSending => status == ApprovalItemStatus.sending;
+  bool get isForwarding => status == ApprovalItemStatus.forwarding;
   bool get isResolved => status == ApprovalItemStatus.resolved;
   bool get isUnknownResult => status == ApprovalItemStatus.unknownResult;
 
-  Duration remainingAt(DateTime now) => request.remainingAt(now);
+  /// Full initial TTL preserved when the item entered the queue
+  /// (`expiresAt - serverNow`, clamped to `>= Duration.zero`).
+  Duration get effectiveInitialTtl {
+    final ttl = initialTtl ?? request.initialTtl;
+    return ttl.isNegative ? Duration.zero : ttl;
+  }
+
+  /// Remaining time at local [now]. While queued (`displayedAt == null`),
+  /// returns the full preserved [effectiveInitialTtl] without deducting queue
+  /// wait time; once displayed at index 0, counts down from [displayedAt].
+  Duration remainingAt(DateTime now) {
+    final ttl = effectiveInitialTtl;
+    final anchor = displayedAt;
+    if (anchor == null) {
+      return ttl;
+    }
+    final elapsed = now.difference(anchor);
+    final effectiveElapsed = elapsed.isNegative ? Duration.zero : elapsed;
+    final remaining = ttl - effectiveElapsed;
+    return remaining.isNegative ? Duration.zero : remaining;
+  }
 
   int remainingSecondsAt(DateTime now) {
     final ms = remainingAt(now).inMilliseconds;
@@ -102,13 +128,27 @@ class ApprovalQueueItem {
     return (ms + 999) ~/ 1000;
   }
 
-  bool isExpiredAt(DateTime now) =>
-      expiredLocally ||
-      outcome == ApprovalOutcome.expired ||
-      remainingAt(now) <= Duration.zero;
+  bool isExpiredAt(DateTime now) {
+    if (status == ApprovalItemStatus.forwarding) {
+      return false;
+    }
+    if (status == ApprovalItemStatus.resolved) {
+      return outcome == ApprovalOutcome.expired || expiredLocally;
+    }
+    if (displayedAt == null) {
+      return expiredLocally || outcome == ApprovalOutcome.expired;
+    }
+    return expiredLocally ||
+        outcome == ApprovalOutcome.expired ||
+        remainingAt(now) <= Duration.zero;
+  }
 
-  bool isNearExpiryLockedAt(DateTime now) =>
-      remainingAt(now) <= denyLockThreshold;
+  bool isNearExpiryLockedAt(DateTime now) {
+    if (status == ApprovalItemStatus.forwarding || displayedAt == null) {
+      return false;
+    }
+    return remainingAt(now) <= denyLockThreshold;
+  }
 
   /// Stage A Deny button is enabled ONLY when connected, hash verification
   /// passed, item is pending, not expired, strictly > 3s remaining, and server
@@ -126,9 +166,10 @@ class ApprovalQueueItem {
     return request.allowedActions.contains(ApprovalDecisionMessage.decisionDeny);
   }
 
-  /// Safe local dismiss is shown whenever the card is locked (expired, <= 3s
-  /// lock, denied, already_resolved, delivery_failed, disconnected, 5s
-  /// unknown-timeout, or hashValid == false) and not currently sending.
+  /// Safe local dismiss is shown whenever the card is locked (forwarding,
+  /// expired, <= 3s lock, denied, already_resolved, delivery_failed,
+  /// disconnected, timeout/unknown, or hashValid == false) and not currently
+  /// awaiting the initial 5s send ack.
   bool canDismiss({
     required bool isConnected,
     required DateTime now,
@@ -142,10 +183,13 @@ class ApprovalQueueItem {
     String? pendingRequestId,
     bool clearPendingRequestId = false,
     String? outcome,
+    bool clearOutcome = false,
     String? statusMessage,
     bool clearStatusMessage = false,
     DateTime? resolvedAt,
     bool? expiredLocally,
+    Duration? initialTtl,
+    DateTime? displayedAt,
   }) {
     return ApprovalQueueItem(
       request: request ?? this.request,
@@ -153,12 +197,14 @@ class ApprovalQueueItem {
       pendingRequestId: clearPendingRequestId
           ? null
           : (pendingRequestId ?? this.pendingRequestId),
-      outcome: outcome ?? this.outcome,
+      outcome: clearOutcome ? null : (outcome ?? this.outcome),
       statusMessage: clearStatusMessage
           ? null
           : (statusMessage ?? this.statusMessage),
       resolvedAt: resolvedAt ?? this.resolvedAt,
       expiredLocally: expiredLocally ?? this.expiredLocally,
+      initialTtl: initialTtl ?? this.initialTtl,
+      displayedAt: displayedAt ?? this.displayedAt,
     );
   }
 
@@ -172,7 +218,9 @@ class ApprovalQueueItem {
         other.outcome == outcome &&
         other.statusMessage == statusMessage &&
         other.resolvedAt == resolvedAt &&
-        other.expiredLocally == expiredLocally;
+        other.expiredLocally == expiredLocally &&
+        other.initialTtl == initialTtl &&
+        other.displayedAt == displayedAt;
   }
 
   @override
@@ -184,6 +232,8 @@ class ApprovalQueueItem {
         statusMessage,
         resolvedAt,
         expiredLocally,
+        initialTtl,
+        displayedAt,
       );
 }
 
@@ -221,6 +271,15 @@ class DeskConsoleController extends ChangeNotifier {
     this.agyRefreshTimeout = const Duration(seconds: 12),
     this.agyCooldownTickInterval = const Duration(seconds: 1),
     this.approvalDecisionTimeout = const Duration(seconds: 5),
+    this.approvalForwardTimeout = const Duration(seconds: 60),
+    this.approvalDeniedAutoDismissDelay =
+        const Duration(milliseconds: 1500),
+    this.approvalAlreadyResolvedAutoDismissDelay =
+        const Duration(milliseconds: 600),
+    this.approvalFailureAutoDismissDelay =
+        const Duration(milliseconds: 2000),
+    this.approvalExpiredAutoDismissDelay =
+        const Duration(milliseconds: 3000),
     this.approvalTickInterval = const Duration(seconds: 1),
   })  : _settingsStorage = settingsStorage,
         _deviceControlService = deviceControlService,
@@ -252,6 +311,11 @@ class DeskConsoleController extends ChangeNotifier {
   final Duration agyRefreshTimeout;
   final Duration agyCooldownTickInterval;
   final Duration approvalDecisionTimeout;
+  final Duration approvalForwardTimeout;
+  final Duration approvalDeniedAutoDismissDelay;
+  final Duration approvalAlreadyResolvedAutoDismissDelay;
+  final Duration approvalFailureAutoDismissDelay;
+  final Duration approvalExpiredAutoDismissDelay;
   final Duration approvalTickInterval;
 
   final StreamController<ActionFeedbackEvent> _feedbackController =
@@ -262,7 +326,10 @@ class DeskConsoleController extends ChangeNotifier {
       <String, ActionButtonVisualState>{};
   final Map<String, Timer> _buttonFeedbackResetTimers = <String, Timer>{};
   final List<ApprovalQueueItem> _approvalQueue = <ApprovalQueueItem>[];
+  final Set<String> _displayedApprovalRefs = <String>{};
   final Map<String, Timer> _approvalDecisionTimers = <String, Timer>{};
+  final Map<String, Timer> _approvalForwardTimers = <String, Timer>{};
+  final Map<String, Timer> _approvalAutoDismissTimers = <String, Timer>{};
   Timer? _approvalTickTimer;
 
   ConnectionConfig? _config;
@@ -531,9 +598,11 @@ class DeskConsoleController extends ChangeNotifier {
     );
 
     _approvalDecisionTimers.remove(approvalRef)?.cancel();
+    _approvalForwardTimers.remove(approvalRef)?.cancel();
     _approvalDecisionTimers[approvalRef] = Timer(approvalDecisionTimeout, () {
       _handleApprovalDecisionTimeout(approvalRef, requestId);
     });
+    _syncApprovalTicker();
     _notifySafely();
 
     final sent = _sendProtocolMessage(
@@ -551,8 +620,15 @@ class DeskConsoleController extends ChangeNotifier {
         _approvalQueue[currentIdx] = _approvalQueue[currentIdx].copyWith(
           status: ApprovalItemStatus.unknownResult,
           clearPendingRequestId: true,
+          clearOutcome: true,
           statusMessage: '結果不明，請至電腦確認',
         );
+        if (currentIdx == 0) {
+          _scheduleApprovalAutoDismiss(
+            approvalRef,
+            approvalFailureAutoDismissDelay,
+          );
+        }
       }
       _syncApprovalTicker();
       _notifySafely();
@@ -575,6 +651,10 @@ class DeskConsoleController extends ChangeNotifier {
     final wasActive = _approvalQueue.isNotEmpty;
     _approvalQueue.removeAt(index);
     _approvalDecisionTimers.remove(approvalRef)?.cancel();
+    _approvalForwardTimers.remove(approvalRef)?.cancel();
+    _approvalAutoDismissTimers.remove(approvalRef)?.cancel();
+    _displayedApprovalRefs.remove(approvalRef);
+    _activateHeadApprovalIfNeeded();
     _syncApprovalTicker();
     _syncNativeNightDimForApprovalChange(wasActive: wasActive);
     _notifySafely();
@@ -845,6 +925,7 @@ class DeskConsoleController extends ChangeNotifier {
       case HelloMessage():
       case ActionMessage():
       case RefreshAgyUsageMessage():
+      case ApprovalDisplayedMessage():
       case ApprovalDecisionMessage():
         break;
     }
@@ -870,7 +951,9 @@ class DeskConsoleController extends ChangeNotifier {
     _buttons = message.buttons;
     _theme = message.theme ?? ConsoleThemeConfig.defaults;
     _pruneStaleButtonState(message.buttons);
+    _reconcileApprovalsOnWelcome(message.pendingApprovalRefs);
     _connectionState = ConsoleConnectionState.connected;
+    _activateHeadApprovalIfNeeded();
     _startHeartbeat(generation);
     _notifySafely();
   }
@@ -1354,25 +1437,91 @@ class DeskConsoleController extends ChangeNotifier {
     }
 
     final wasActive = _approvalQueue.isNotEmpty;
-    final now = _now();
-    final alreadyExpired = message.remainingAt(now) <= Duration.zero;
-    final item = (alreadyExpired && message.hashValid)
-        ? ApprovalQueueItem(
-            request: message,
-            status: ApprovalItemStatus.resolved,
-            outcome: ApprovalOutcome.expired,
-            statusMessage: '已逾時失效，請於電腦處理',
-            expiredLocally: true,
-          )
-        : ApprovalQueueItem(
-            request: message,
-            status: ApprovalItemStatus.pending,
-          );
+    final item = ApprovalQueueItem(
+      request: message,
+      status: ApprovalItemStatus.pending,
+      initialTtl: message.initialTtl,
+    );
 
     _approvalQueue.add(item);
+    _activateHeadApprovalIfNeeded();
     _syncApprovalTicker();
     _syncNativeNightDimForApprovalChange(wasActive: wasActive);
     _notifySafely();
+  }
+
+  /// Promotes the current head (index 0) approval item into the active
+  /// foreground state: anchors its countdown to `now + initialTtl` on first
+  /// display (so queued items never lose TTL while waiting) and sends
+  /// `approval_displayed` over WebSocket at most once per `approval_ref`.
+  void _activateHeadApprovalIfNeeded() {
+    if (_disposed || _approvalQueue.isEmpty) {
+      return;
+    }
+    var head = _approvalQueue.first;
+    final now = _now();
+    if (head.displayedAt == null) {
+      final alreadyExpired = head.effectiveInitialTtl <= Duration.zero;
+      if (head.isPending && alreadyExpired && head.hashValid) {
+        head = head.copyWith(
+          status: ApprovalItemStatus.resolved,
+          outcome: ApprovalOutcome.expired,
+          statusMessage: '已逾時失效，請於電腦處理',
+          resolvedAt: now.toUtc(),
+          expiredLocally: true,
+          displayedAt: now,
+        );
+        _approvalQueue[0] = head;
+        _scheduleApprovalAutoDismiss(
+          head.approvalRef,
+          approvalExpiredAutoDismissDelay,
+        );
+      } else {
+        head = head.copyWith(displayedAt: now);
+        _approvalQueue[0] = head;
+        if (head.isResolved) {
+          final delay = _autoDismissDelayForOutcome(head.outcome);
+          if (delay != null) {
+            _scheduleApprovalAutoDismiss(head.approvalRef, delay);
+          }
+        }
+      }
+    }
+
+    if (isConnected &&
+        !head.isResolved &&
+        !_displayedApprovalRefs.contains(head.approvalRef)) {
+      final sent = _sendProtocolMessage(
+        ApprovalDisplayedMessage(approvalRef: head.approvalRef),
+      );
+      if (sent) {
+        _displayedApprovalRefs.add(head.approvalRef);
+      }
+    }
+  }
+
+  void _reconcileApprovalsOnWelcome(List<String>? pendingApprovalRefs) {
+    if (pendingApprovalRefs == null || _approvalQueue.isEmpty) {
+      return;
+    }
+    final activeRefs = pendingApprovalRefs.toSet();
+    final nowUtc = _now().toUtc();
+    for (var i = 0; i < _approvalQueue.length; i++) {
+      final item = _approvalQueue[i];
+      if (_isCountdownActiveStatus(item.status) &&
+          !activeRefs.contains(item.approvalRef)) {
+        _approvalDecisionTimers.remove(item.approvalRef)?.cancel();
+        _approvalForwardTimers.remove(item.approvalRef)?.cancel();
+        _approvalQueue[i] = item.copyWith(
+          status: ApprovalItemStatus.resolved,
+          clearPendingRequestId: true,
+          outcome: ApprovalOutcome.alreadyResolved,
+          statusMessage: '斷線期間狀態已變更，請至電腦確認',
+          resolvedAt: nowUtc,
+        );
+      }
+    }
+    _syncApprovalTicker();
   }
 
   void _handleApprovalResult(ApprovalResultMessage result) {
@@ -1390,20 +1539,69 @@ class DeskConsoleController extends ChangeNotifier {
     }
 
     final item = _approvalQueue[index];
-    _approvalDecisionTimers.remove(item.approvalRef)?.cancel();
+    final ref = item.approvalRef;
+    _approvalDecisionTimers.remove(ref)?.cancel();
+    _approvalForwardTimers.remove(ref)?.cancel();
+
+    final now = _now();
+    // Phase 1 ack: backend accepted deny and forwarded to PC coordinator
+    // (extending server-side grace to DENY_EXECUTION_GRACE_SECONDS = 60s).
+    // Never expire locally against the pre-extension expiresAt once accepted.
+    if (result.ok && result.outcome == ApprovalOutcome.denyRequested) {
+      if (item.isResolved && !item.expiredLocally) {
+        return;
+      }
+      _approvalAutoDismissTimers.remove(ref)?.cancel();
+      _approvalQueue[index] = item.copyWith(
+        status: ApprovalItemStatus.forwarding,
+        clearPendingRequestId: true,
+        outcome: ApprovalOutcome.denyRequested,
+        statusMessage: '已送出，等待電腦端執行拒絕…',
+        expiredLocally: false,
+      );
+      _approvalForwardTimers[ref] = Timer(approvalForwardTimeout, () {
+        _handleApprovalForwardTimeout(ref);
+      });
+      _syncApprovalTicker();
+      _notifySafely();
+      return;
+    }
+
+    // Fail-closed: if ok == false, NEVER enter forwarding or display success
+    // even if outcome is unexpected or malformed.
+    final effectiveOutcome = !result.ok &&
+            (result.outcome == ApprovalOutcome.denied ||
+                result.outcome == ApprovalOutcome.denyRequested)
+        ? ApprovalOutcome.deliveryFailed
+        : result.outcome;
+
+    // Queued item (index >= 1) already handled on PC -> remove directly without
+    // displaying or scheduling a timer.
+    if (index >= 1 && effectiveOutcome == ApprovalOutcome.alreadyResolved) {
+      _removeQueuedApprovalAt(index);
+      return;
+    }
+
     _approvalQueue[index] = item.copyWith(
       status: ApprovalItemStatus.resolved,
       clearPendingRequestId: true,
-      outcome: result.outcome,
+      outcome: effectiveOutcome,
       statusMessage: _resolveApprovalStatusMessage(
-        outcome: result.outcome,
+        outcome: effectiveOutcome,
         rawMessage: result.message,
+        ok: result.ok,
       ),
-      resolvedAt: _now().toUtc(),
-      expiredLocally: result.outcome == ApprovalOutcome.expired
+      resolvedAt: now.toUtc(),
+      expiredLocally: effectiveOutcome == ApprovalOutcome.expired
           ? true
           : item.expiredLocally,
     );
+    if (index == 0) {
+      final delay = _autoDismissDelayForOutcome(effectiveOutcome);
+      if (delay != null) {
+        _scheduleApprovalAutoDismiss(ref, delay);
+      }
+    }
     _syncApprovalTicker();
     _notifySafely();
   }
@@ -1413,9 +1611,22 @@ class DeskConsoleController extends ChangeNotifier {
     if (index < 0) {
       return;
     }
+    if (!ApprovalOutcome.isTerminalOutcome(message.outcome)) {
+      return;
+    }
+
+    // Queued item (index >= 1) already handled on PC -> remove directly without
+    // ever surfacing it on the overlay or opening a timer.
+    if (index >= 1 && message.outcome == ApprovalOutcome.alreadyResolved) {
+      _removeQueuedApprovalAt(index);
+      return;
+    }
 
     final item = _approvalQueue[index];
-    _approvalDecisionTimers.remove(item.approvalRef)?.cancel();
+    final ref = item.approvalRef;
+    _approvalDecisionTimers.remove(ref)?.cancel();
+    _approvalForwardTimers.remove(ref)?.cancel();
+
     _approvalQueue[index] = item.copyWith(
       status: ApprovalItemStatus.resolved,
       clearPendingRequestId: true,
@@ -1429,8 +1640,52 @@ class DeskConsoleController extends ChangeNotifier {
           ? true
           : item.expiredLocally,
     );
+    if (index == 0) {
+      final delay = _autoDismissDelayForOutcome(message.outcome);
+      if (delay != null) {
+        _scheduleApprovalAutoDismiss(ref, delay);
+      }
+    }
     _syncApprovalTicker();
     _notifySafely();
+  }
+
+  void _removeQueuedApprovalAt(int index) {
+    final ref = _approvalQueue[index].approvalRef;
+    _approvalQueue.removeAt(index);
+    _approvalDecisionTimers.remove(ref)?.cancel();
+    _approvalForwardTimers.remove(ref)?.cancel();
+    _approvalAutoDismissTimers.remove(ref)?.cancel();
+    _displayedApprovalRefs.remove(ref);
+    _syncApprovalTicker();
+    _notifySafely();
+  }
+
+  Duration? _autoDismissDelayForOutcome(String? outcome) {
+    if (outcome == null || !ApprovalOutcome.isTerminalOutcome(outcome)) {
+      return null;
+    }
+    return switch (outcome) {
+      ApprovalOutcome.denied => approvalDeniedAutoDismissDelay,
+      ApprovalOutcome.alreadyResolved =>
+        approvalAlreadyResolvedAutoDismissDelay,
+      ApprovalOutcome.expired => approvalExpiredAutoDismissDelay,
+      _ => approvalFailureAutoDismissDelay,
+    };
+  }
+
+  void _scheduleApprovalAutoDismiss(String approvalRef, Duration delay) {
+    _approvalAutoDismissTimers.remove(approvalRef)?.cancel();
+    if (_disposed) {
+      return;
+    }
+    _approvalAutoDismissTimers[approvalRef] = Timer(delay, () {
+      _approvalAutoDismissTimers.remove(approvalRef);
+      if (_disposed) {
+        return;
+      }
+      dismissApproval(approvalRef);
+    });
   }
 
   void _handleApprovalDecisionTimeout(String approvalRef, String requestId) {
@@ -1451,15 +1706,52 @@ class DeskConsoleController extends ChangeNotifier {
     _approvalQueue[index] = item.copyWith(
       status: ApprovalItemStatus.unknownResult,
       clearPendingRequestId: true,
+      clearOutcome: true,
       statusMessage: '結果不明，請至電腦確認',
     );
+    if (index == 0) {
+      _scheduleApprovalAutoDismiss(
+        approvalRef,
+        approvalFailureAutoDismissDelay,
+      );
+    }
+    _syncApprovalTicker();
+    _notifySafely();
+  }
+
+  void _handleApprovalForwardTimeout(String approvalRef) {
+    _approvalForwardTimers.remove(approvalRef);
+    if (_disposed) {
+      return;
+    }
+    final index = _indexOfApproval(approvalRef);
+    if (index < 0) {
+      return;
+    }
+    final item = _approvalQueue[index];
+    if (item.status != ApprovalItemStatus.forwarding) {
+      return;
+    }
+
+    _approvalQueue[index] = item.copyWith(
+      status: ApprovalItemStatus.unknownResult,
+      clearPendingRequestId: true,
+      clearOutcome: true,
+      statusMessage: '電腦端回應逾時，請直接於電腦端確認',
+    );
+    if (index == 0) {
+      _scheduleApprovalAutoDismiss(
+        approvalRef,
+        approvalFailureAutoDismissDelay,
+      );
+    }
     _syncApprovalTicker();
     _notifySafely();
   }
 
   /// Fail-closed disconnect protection: keep approval cards visible, cancel
-  /// in-flight decision timers, and transition any in-flight `sending` card
-  /// into `unknownResult` (never show success).
+  /// in-flight decision/forward timers, and transition any in-flight `sending`
+  /// or `forwarding` card into `unknownResult` (never show success).
   void _handleApprovalsOnDisconnect() {
     if (_approvalDecisionTimers.isNotEmpty) {
       for (final timer in _approvalDecisionTimers.values) {
@@ -1467,25 +1759,41 @@ class DeskConsoleController extends ChangeNotifier {
       }
       _approvalDecisionTimers.clear();
     }
+    if (_approvalForwardTimers.isNotEmpty) {
+      for (final timer in _approvalForwardTimers.values) {
+        timer.cancel();
+      }
+      _approvalForwardTimers.clear();
+    }
     for (var i = 0; i < _approvalQueue.length; i++) {
       final item = _approvalQueue[i];
-      if (item.status == ApprovalItemStatus.sending) {
+      if (item.status == ApprovalItemStatus.sending ||
+          item.status == ApprovalItemStatus.forwarding) {
         _approvalQueue[i] = item.copyWith(
           status: ApprovalItemStatus.unknownResult,
           clearPendingRequestId: true,
-          statusMessage: '結果不明，請至電腦確認',
+          clearOutcome: true,
+          statusMessage: '連線中斷，結果不明，請直接於電腦端確認',
         );
       }
     }
     _syncApprovalTicker();
   }
 
+  bool _isExpiryTrackedStatus(ApprovalItemStatus status) =>
+      status == ApprovalItemStatus.pending ||
+      status == ApprovalItemStatus.sending;
+
+  bool _isCountdownActiveStatus(ApprovalItemStatus status) =>
+      _isExpiryTrackedStatus(status) ||
+      status == ApprovalItemStatus.forwarding;
+
   void _syncApprovalTicker() {
+    final head = _approvalQueue.isNotEmpty ? _approvalQueue.first : null;
     final needsTicker = !_disposed &&
-        _approvalQueue.any(
-          (ApprovalQueueItem item) =>
-              item.status == ApprovalItemStatus.pending && !item.expiredLocally,
-        );
+        head != null &&
+        _isCountdownActiveStatus(head.status) &&
+        !head.expiredLocally;
     if (!needsTicker) {
       _approvalTickTimer?.cancel();
       _approvalTickTimer = null;
@@ -1503,21 +1811,36 @@ class DeskConsoleController extends ChangeNotifier {
       _approvalTickTimer = null;
       return;
     }
+    if (_approvalQueue.isEmpty) {
+      _syncApprovalTicker();
+      return;
+    }
     final now = _now();
-    for (var i = 0; i < _approvalQueue.length; i++) {
-      final item = _approvalQueue[i];
-      if (item.status == ApprovalItemStatus.pending &&
-          !item.expiredLocally &&
-          item.remainingAt(now) <= Duration.zero) {
-        _approvalQueue[i] = item.copyWith(
-          status: item.hashValid
-              ? ApprovalItemStatus.resolved
-              : ApprovalItemStatus.pending,
-          outcome: item.hashValid ? ApprovalOutcome.expired : item.outcome,
-          statusMessage:
-              item.hashValid ? '已逾時失效，請於電腦處理' : item.statusMessage,
-          expiredLocally: true,
-        );
+    final head = _approvalQueue.first;
+    // Only the foreground (index 0) item counts down; queued items (index >= 1)
+    // preserve their full initial TTL until promoted to index 0.
+    // Only `pending` and `sending` expire locally against `expiresAt`;
+    // `forwarding` is governed by `approvalForwardTimeout` (60s),
+    // server `approval_resolved`, or disconnect.
+    if (_isExpiryTrackedStatus(head.status) &&
+        !head.expiredLocally &&
+        head.remainingAt(now) <= Duration.zero) {
+      final ref = head.approvalRef;
+      _approvalDecisionTimers.remove(ref)?.cancel();
+      _approvalForwardTimers.remove(ref)?.cancel();
+      _approvalQueue[0] = head.copyWith(
+        status: head.hashValid
+            ? ApprovalItemStatus.resolved
+            : ApprovalItemStatus.pending,
+        clearPendingRequestId: true,
+        outcome: head.hashValid ? ApprovalOutcome.expired : head.outcome,
+        statusMessage:
+            head.hashValid ? '已逾時失效，請於電腦處理' : head.statusMessage,
+        resolvedAt: head.hashValid ? now.toUtc() : head.resolvedAt,
+        expiredLocally: true,
+      );
+      if (head.hashValid) {
+        _scheduleApprovalAutoDismiss(ref, approvalExpiredAutoDismissDelay);
       }
     }
     _syncApprovalTicker();
@@ -1541,22 +1864,40 @@ class DeskConsoleController extends ChangeNotifier {
       timer.cancel();
     }
     _approvalDecisionTimers.clear();
+    for (final timer in _approvalForwardTimers.values) {
+      timer.cancel();
+    }
+    _approvalForwardTimers.clear();
+    for (final timer in _approvalAutoDismissTimers.values) {
+      timer.cancel();
+    }
+    _approvalAutoDismissTimers.clear();
+    _displayedApprovalRefs.clear();
   }
 
   String _resolveApprovalStatusMessage({
     required String outcome,
     required String rawMessage,
+    bool ok = true,
   }) {
     final trimmed = rawMessage.trim();
     return switch (outcome) {
+      ApprovalOutcome.denyRequested => '已送出，等待電腦端執行拒絕…',
       ApprovalOutcome.denied => '已拒絕此請求',
       ApprovalOutcome.expired => '已逾時失效，請於電腦處理',
       ApprovalOutcome.alreadyResolved => '此請求已在電腦端處理',
-      ApprovalOutcome.allowDisabled => '階段 A 停用允許操作，已拒收',
-      ApprovalOutcome.invalidHash => '內容雜湊驗證失敗，後端已拒收，請於電腦確認',
-      ApprovalOutcome.deliveryFailed => '送回失敗，請至電腦確認（不會自動允許）',
-      ApprovalOutcome.unknownRef => '找不到對應的批核請求，請至電腦確認',
-      _ => trimmed.isNotEmpty ? trimmed : '此請求已結束，請於電腦確認',
+      ApprovalOutcome.allowDisabled =>
+        '階段 A 停用允許操作，未能替你拒絕，請直接於電腦端處理（不會自動允許）',
+      ApprovalOutcome.invalidHash =>
+        '內容雜湊驗證失敗，未能替你拒絕，請直接於電腦端處理（不會自動允許）',
+      ApprovalOutcome.deliveryFailed => '未能替你拒絕，請直接於電腦端處理（不會自動允許）',
+      ApprovalOutcome.unknownRef =>
+        '找不到對應的批核請求，未能替你拒絕，請直接於電腦端處理（不會自動允許）',
+      _ => (!ok || ApprovalOutcome.isFailureOutcome(outcome))
+          ? (trimmed.isNotEmpty
+              ? '未能替你拒絕（$trimmed），請直接於電腦端處理（不會自動允許）'
+              : '未能替你拒絕，請直接於電腦端處理（不會自動允許）')
+          : (trimmed.isNotEmpty ? trimmed : '此請求已結束，請於電腦確認'),
     };
   }
 

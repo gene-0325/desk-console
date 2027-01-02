@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -7,6 +9,7 @@ import 'package:desk_console/models/protocol_messages.dart';
 import 'package:desk_console/services/device_control_service.dart';
 import 'package:desk_console/services/ws_client.dart';
 import 'package:desk_console/ui/widgets/approval_overlay.dart';
+import 'package:desk_console/ui/widgets/glass_surface.dart';
 import 'package:desk_console/utils/approval_hash.dart';
 
 import 'test_helpers.dart';
@@ -197,7 +200,7 @@ void main() {
         await tester.pump();
         expect(find.byKey(const Key('approval_overlay_root')), findsOneWidget);
 
-        // Dismissing after resolution restores night dim overlay back to 0.38.
+        // already_resolved locks immediately and auto-dismisses at 600ms, restoring night dim.
         channel.serverSend(<String, Object?>{
           'type': 'approval_resolved',
           'approval_ref': '7f3d2b908c1a4f129a3b1234567890ab',
@@ -206,7 +209,20 @@ void main() {
           'message': 'Handled on PC',
         });
         await tester.pump();
-        await tester.tap(find.byKey(const Key('approval_dismiss_button')));
+        expect(find.text('此請求已在電腦端處理'), findsOneWidget);
+        expect(
+          tester
+              .widget<FilledButton>(
+                find.byKey(const Key('approval_deny_button')),
+              )
+              .onPressed,
+          isNull,
+        );
+
+        // Still visible at 599ms; auto-dismissed at 600ms.
+        await tester.pump(const Duration(milliseconds: 599));
+        expect(find.byKey(const Key('approval_overlay_root')), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 1));
         await tester.pump();
 
         expect(find.byKey(const Key('approval_overlay_root')), findsNothing);
@@ -646,6 +662,556 @@ void main() {
           find.byKey(const Key('approval_dismiss_button')),
           findsOneWidget,
         );
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'renders forwarding banner, waiting button label, dismiss button, and transitions to green denied or red delivery_failed with zero overflow at 800x450 and 1280x720',
+        (WidgetTester tester) async {
+      for (final size in const <Size>[Size(800, 450), Size(1280, 720)]) {
+        _setLandscapeViewport(tester, size: size);
+
+        var fakeNow = DateTime.utc(2026, 12, 31, 12, 0, 0);
+        var reqSeq = 0;
+        late FakeWebSocketChannel channel;
+        final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+        final controller = DeskConsoleController(
+          settingsStorage: storage,
+          requestIdGenerator: () => 'ui-fwd-${++reqSeq}',
+          now: () => fakeNow,
+          channelFactory: (Uri _) {
+            channel = FakeWebSocketChannel();
+            return channel;
+          },
+        );
+
+        try {
+          await tester.pumpWidget(
+            DeskConsoleApp(
+              controller: controller,
+              clockNow: () => fakeNow,
+              autoInitialize: false,
+            ),
+          );
+          await controller.initialize();
+          await tester.pump();
+          channel.serverSend(<String, Object?>{
+            'type': 'welcome',
+            'ok': true,
+            'server_version': '0.8.0',
+            'protocol_version': '0.8',
+            'buttons': const <Object?>[],
+            'pending_approval_refs': const <String>[],
+          });
+          await tester.pump();
+
+          // 1. Two-phase forwarding -> green denied.
+          channel.serverSend(
+            _buildApprovalPayload(
+              approvalRef: 'ref-ui-ok',
+              contentComplete: false,
+              serverNow: fakeNow,
+            ),
+          );
+          await tester.pump();
+
+          await tester.tap(find.byKey(const Key('approval_deny_button')));
+          await tester.pump();
+          expect(find.text('傳送中...'), findsOneWidget);
+
+          channel.serverSend(<String, Object?>{
+            'type': 'approval_result',
+            'request_id': 'ui-fwd-1',
+            'approval_ref': 'ref-ui-ok',
+            'ok': true,
+            'outcome': ApprovalOutcome.denyRequested,
+            'message': 'Forwarded to PC',
+          });
+          await tester.pump();
+
+          expect(find.text('已送出，等待電腦端執行拒絕…'), findsOneWidget);
+          expect(find.text('等待電腦端執行…'), findsOneWidget);
+          expect(find.byKey(const Key('approval_dismiss_button')), findsOneWidget);
+          expect(
+            tester
+                .widget<FilledButton>(
+                  find.byKey(const Key('approval_deny_button')),
+                )
+                .onPressed,
+            isNull,
+          );
+          expect(find.byType(BackdropFilter), findsNothing);
+          expect(tester.takeException(), isNull);
+
+          // Countdown continues ticking while forwarding (never freezes).
+          fakeNow = fakeNow.add(const Duration(seconds: 5));
+          await tester.pump(const Duration(seconds: 1));
+          expect(find.text('剩餘 55s'), findsOneWidget);
+
+          // Final denied arrives -> green banner.
+          channel.serverSend(<String, Object?>{
+            'type': 'approval_resolved',
+            'approval_ref': 'ref-ui-ok',
+            'outcome': ApprovalOutcome.denied,
+            'resolved_at': fakeNow.toIso8601String(),
+            'message': 'Denied on PC',
+          });
+          await tester.pump();
+          expect(find.text('已拒絕此請求'), findsOneWidget);
+          final deniedBannerIcon = tester.widget<Icon>(
+            find.descendant(
+              of: find.byKey(const Key('approval_status_banner')),
+              matching: find.byType(Icon),
+            ),
+          );
+          expect(deniedBannerIcon.color, DarkGlassPalette.successGlow);
+          await tester.tap(find.byKey(const Key('approval_dismiss_button')));
+          await tester.pump();
+
+          // 2. Forwarding -> delivery_failed renders RED failureGlow banner and never auto-dismisses.
+          channel.serverSend(
+            _buildApprovalPayload(
+              approvalRef: 'ref-ui-fail',
+              serverNow: fakeNow,
+            ),
+          );
+          await tester.pump();
+          await tester.tap(find.byKey(const Key('approval_deny_button')));
+          await tester.pump();
+          channel.serverSend(<String, Object?>{
+            'type': 'approval_result',
+            'request_id': 'ui-fwd-2',
+            'approval_ref': 'ref-ui-fail',
+            'ok': true,
+            'outcome': ApprovalOutcome.denyRequested,
+            'message': 'Forwarded',
+          });
+          await tester.pump();
+          channel.serverSend(<String, Object?>{
+            'type': 'approval_resolved',
+            'approval_ref': 'ref-ui-fail',
+            'outcome': ApprovalOutcome.deliveryFailed,
+            'resolved_at': fakeNow.toIso8601String(),
+            'message': 'CLI error',
+          });
+          await tester.pump();
+
+          expect(
+            find.text('未能替你拒絕，請直接於電腦端處理（不會自動允許）'),
+            findsOneWidget,
+          );
+          final failBannerIcon = tester.widget<Icon>(
+            find.descendant(
+              of: find.byKey(const Key('approval_status_banner')),
+              matching: find.byType(Icon),
+            ),
+          );
+          expect(failBannerIcon.color, DarkGlassPalette.failureGlow);
+          expect(failBannerIcon.icon, Icons.error_outline_rounded);
+
+          // Failure banner remains visible at 1999ms and auto-dismisses at 2000ms.
+          await tester.pump(const Duration(milliseconds: 1999));
+          expect(find.byKey(const Key('approval_overlay_root')), findsOneWidget);
+          await tester.pump(const Duration(milliseconds: 1));
+          await tester.pump();
+          expect(find.byKey(const Key('approval_overlay_root')), findsNothing);
+          expect(tester.takeException(), isNull);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          controller.dispose();
+        }
+      }
+    });
+
+    testWidgets(
+        'default 60s forwarding timeout (not 45s) and ok:false unknown outcome show red failureGlow alert banners and auto-dismiss at 2.0s',
+        (WidgetTester tester) async {
+      _setLandscapeViewport(tester, size: const Size(800, 450));
+
+      final fakeNow = DateTime.utc(2026, 12, 31, 12, 0, 0);
+      var reqSeq = 0;
+      late FakeWebSocketChannel channel;
+      final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        requestIdGenerator: () => 'ui-err-${++reqSeq}',
+        now: () => fakeNow,
+        channelFactory: (Uri _) {
+          channel = FakeWebSocketChannel();
+          // Echo heartbeat pings so the live WebSocket stays up across 60s.
+          channel.fakeSink.onAdd = (Object? data) {
+            if (data is String) {
+              final decoded = jsonDecode(data);
+              if (decoded is Map<String, dynamic> &&
+                  decoded['type'] == 'ping') {
+                channel.serverSend(<String, Object?>{
+                  'type': 'pong',
+                  'timestamp': decoded['timestamp'],
+                });
+              }
+            }
+          };
+          return channel;
+        },
+      );
+
+      try {
+        await tester.pumpWidget(
+          DeskConsoleApp(
+            controller: controller,
+            clockNow: () => fakeNow,
+            autoInitialize: false,
+          ),
+        );
+        await controller.initialize();
+        await tester.pump();
+        channel.serverSend(<String, Object?>{
+          'type': 'welcome',
+          'ok': true,
+          'server_version': '0.8.0',
+          'protocol_version': '0.8',
+          'buttons': const <Object?>[],
+        });
+        await tester.pump();
+
+        // 1. Default 60s forwarding timeout: at 45s and 59s still forwarding; at 60s -> red timeout banner.
+        channel.serverSend(
+          _buildApprovalPayload(
+            approvalRef: 'ref-fwd-timeout',
+            serverNow: fakeNow,
+          ),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('approval_deny_button')));
+        await tester.pump();
+        channel.serverSend(<String, Object?>{
+          'type': 'approval_result',
+          'request_id': 'ui-err-1',
+          'approval_ref': 'ref-fwd-timeout',
+          'ok': true,
+          'outcome': ApprovalOutcome.denyRequested,
+          'message': 'Forwarded',
+        });
+        await tester.pump();
+
+        await tester.pump(const Duration(seconds: 45));
+        expect(find.text('已送出，等待電腦端執行拒絕…'), findsOneWidget);
+        expect(find.text('電腦端回應逾時，請直接於電腦端確認'), findsNothing);
+
+        await tester.pump(const Duration(seconds: 14));
+        expect(find.text('已送出，等待電腦端執行拒絕…'), findsOneWidget);
+        expect(find.text('電腦端回應逾時，請直接於電腦端確認'), findsNothing);
+
+        await tester.pump(const Duration(seconds: 1));
+        expect(find.text('電腦端回應逾時，請直接於電腦端確認'), findsOneWidget);
+        final timeoutIcon = tester.widget<Icon>(
+          find.descendant(
+            of: find.byKey(const Key('approval_status_banner')),
+            matching: find.byType(Icon),
+          ),
+        );
+        expect(timeoutIcon.color, DarkGlassPalette.failureGlow);
+        await tester.tap(find.byKey(const Key('approval_dismiss_button')));
+        await tester.pump();
+
+        // 2. ok: false with unknown outcome -> red banner, never green.
+        channel.serverSend(
+          _buildApprovalPayload(
+            approvalRef: 'ref-ok-false',
+            serverNow: fakeNow,
+          ),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('approval_deny_button')));
+        await tester.pump();
+        channel.serverSend(<String, Object?>{
+          'type': 'approval_result',
+          'request_id': 'ui-err-2',
+          'approval_ref': 'ref-ok-false',
+          'ok': false,
+          'outcome': 'something_unknown',
+          'message': 'bridge error',
+        });
+        await tester.pump();
+
+        expect(find.textContaining('未能替你拒絕'), findsOneWidget);
+        expect(find.text('已拒絕此請求'), findsNothing);
+        final errIcon = tester.widget<Icon>(
+          find.descendant(
+            of: find.byKey(const Key('approval_status_banner')),
+            matching: find.byType(Icon),
+          ),
+        );
+        expect(errIcon.color, DarkGlassPalette.failureGlow);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'forwarding past original expiresAt never shows expired or negative countdown and settles cleanly on late denied',
+        (WidgetTester tester) async {
+      for (final size in const <Size>[Size(800, 450), Size(1280, 720)]) {
+        _setLandscapeViewport(tester, size: size);
+
+        var fakeNow = DateTime.utc(2026, 12, 31, 12, 0, 0);
+        var reqSeq = 0;
+        late FakeWebSocketChannel channel;
+        final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+        final controller = DeskConsoleController(
+          settingsStorage: storage,
+          requestIdGenerator: () => 'ui-grace-${++reqSeq}',
+          now: () => fakeNow,
+          channelFactory: (Uri _) {
+            channel = FakeWebSocketChannel();
+            return channel;
+          },
+        );
+
+        try {
+          await tester.pumpWidget(
+            DeskConsoleApp(
+              controller: controller,
+              clockNow: () => fakeNow,
+              autoInitialize: false,
+            ),
+          );
+          await controller.initialize();
+          await tester.pump();
+          channel.serverSend(<String, Object?>{
+            'type': 'welcome',
+            'ok': true,
+            'server_version': '0.8.0',
+            'protocol_version': '0.8',
+            'buttons': const <Object?>[],
+          });
+          await tester.pump();
+
+          channel.serverSend(
+            _buildApprovalPayload(
+              approvalRef: 'ref-grace',
+              serverNow: fakeNow,
+              ttl: const Duration(seconds: 60),
+            ),
+          );
+          await tester.pump();
+
+          // Tap Deny at T=55s (5s remaining) and receive Phase 1 ack.
+          fakeNow = fakeNow.add(const Duration(seconds: 55));
+          await tester.pump(const Duration(seconds: 1));
+          expect(find.text('剩餘 5s'), findsOneWidget);
+
+          await tester.tap(find.byKey(const Key('approval_deny_button')));
+          await tester.pump();
+          channel.serverSend(<String, Object?>{
+            'type': 'approval_result',
+            'request_id': 'ui-grace-1',
+            'approval_ref': 'ref-grace',
+            'ok': true,
+            'outcome': ApprovalOutcome.denyRequested,
+            'message': 'Forwarded to PC',
+          });
+          await tester.pump();
+
+          // Advance past original 60s expiresAt (T=70s, 15s into forwarding).
+          fakeNow = fakeNow.add(const Duration(seconds: 15));
+          await tester.pump(const Duration(seconds: 15));
+
+          // Never displays expired or negative seconds; stays forwarding with indeterminate bar.
+          final countdownText = tester
+              .widget<Text>(find.byKey(const Key('approval_countdown_text')))
+              .data;
+          expect(countdownText, '等待執行…');
+          expect(countdownText, isNot(contains('-')));
+          expect(find.text('已逾時'), findsNothing);
+          expect(find.text('已逾時失效，請於電腦處理'), findsNothing);
+          expect(find.text('已送出，等待電腦端執行拒絕…'), findsOneWidget);
+          final progressBar = tester.widget<LinearProgressIndicator>(
+            find.byKey(const Key('approval_countdown_bar')),
+          );
+          expect(progressBar.value, isNull);
+          expect(find.byType(BackdropFilter), findsNothing);
+          expect(tester.takeException(), isNull);
+
+          // Late approval_resolved(denied) arrives at T=75s -> green denied, never expired.
+          fakeNow = fakeNow.add(const Duration(seconds: 5));
+          channel.serverSend(<String, Object?>{
+            'type': 'approval_resolved',
+            'approval_ref': 'ref-grace',
+            'outcome': ApprovalOutcome.denied,
+            'resolved_at': fakeNow.toIso8601String(),
+            'message': 'Denied on PC',
+          });
+          await tester.pump();
+
+          expect(find.text('已拒絕此請求'), findsOneWidget);
+          expect(find.text('已拒絕'), findsOneWidget);
+          expect(find.text('已逾時'), findsNothing);
+          expect(tester.takeException(), isNull);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          controller.dispose();
+        }
+      }
+    });
+
+    testWidgets(
+        'multi-approval queue shows 1 / 2 badge, removes queued already_resolved silently, auto-dismisses denied (1.5s) & expired (3.0s), and resets promoted card to full 60s TTL with approval_displayed',
+        (WidgetTester tester) async {
+      _setLandscapeViewport(tester, size: const Size(1280, 720));
+
+      var fakeNow = DateTime.utc(2026, 12, 31, 12, 0, 0);
+      var reqSeq = 0;
+      late FakeWebSocketChannel channel;
+      final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        requestIdGenerator: () => 'ui-q-${++reqSeq}',
+        now: () => fakeNow,
+        channelFactory: (Uri _) {
+          channel = FakeWebSocketChannel();
+          channel.fakeSink.onAdd = (Object? data) {
+            if (data is String) {
+              final decoded = jsonDecode(data);
+              if (decoded is Map<String, dynamic> &&
+                  decoded['type'] == 'ping') {
+                channel.serverSend(<String, Object?>{
+                  'type': 'pong',
+                  'timestamp': decoded['timestamp'],
+                });
+              }
+            }
+          };
+          return channel;
+        },
+      );
+
+      try {
+        await tester.pumpWidget(
+          DeskConsoleApp(
+            controller: controller,
+            clockNow: () => fakeNow,
+            autoInitialize: false,
+          ),
+        );
+        await controller.initialize();
+        await tester.pump();
+        channel.serverSend(<String, Object?>{
+          'type': 'welcome',
+          'ok': true,
+          'server_version': '0.8.0',
+          'protocol_version': '0.8',
+          'buttons': const <Object?>[],
+        });
+        await tester.pump();
+
+        // Enqueue 3 approvals: ref-1 (active), ref-bg-done (queued), ref-2 (queued).
+        channel.serverSend(
+          _buildApprovalPayload(
+            approvalRef: 'ref-1',
+            title: 'Command One',
+            serverNow: fakeNow,
+            ttl: const Duration(seconds: 60),
+          ),
+        );
+        channel.serverSend(
+          _buildApprovalPayload(
+            approvalRef: 'ref-bg-done',
+            title: 'Handled In Queue',
+            serverNow: fakeNow,
+            ttl: const Duration(seconds: 60),
+          ),
+        );
+        channel.serverSend(
+          _buildApprovalPayload(
+            approvalRef: 'ref-2',
+            title: 'Command Two',
+            serverNow: fakeNow,
+            ttl: const Duration(seconds: 60),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.text('1 / 3'), findsOneWidget);
+        expect(find.text('Command One'), findsOneWidget);
+        expect(find.text('剩餘 60s'), findsOneWidget);
+
+        // Queued item ref-bg-done resolved on PC -> removed directly; badge updates to 1 / 2.
+        channel.serverSend(<String, Object?>{
+          'type': 'approval_resolved',
+          'approval_ref': 'ref-bg-done',
+          'outcome': ApprovalOutcome.alreadyResolved,
+          'resolved_at': fakeNow.toIso8601String(),
+          'message': 'Done on PC',
+        });
+        await tester.pump();
+        expect(find.text('1 / 2'), findsOneWidget);
+        expect(find.text('Handled In Queue'), findsNothing);
+
+        // Advance 40s on Command One -> 20s left.
+        fakeNow = fakeNow.add(const Duration(seconds: 40));
+        await tester.pump(const Duration(seconds: 40));
+        expect(find.text('剩餘 20s'), findsOneWidget);
+
+        // Tap Deny on Command One -> receive denied -> auto-dismisses at 1.5s and shows Command Two.
+        await tester.tap(find.byKey(const Key('approval_deny_button')));
+        await tester.pump();
+        channel.serverSend(<String, Object?>{
+          'type': 'approval_result',
+          'request_id': 'ui-q-1',
+          'approval_ref': 'ref-1',
+          'ok': true,
+          'outcome': ApprovalOutcome.denied,
+          'message': 'Denied',
+        });
+        await tester.pump();
+        expect(find.text('已拒絕此請求'), findsOneWidget);
+
+        fakeNow = fakeNow.add(const Duration(milliseconds: 1499));
+        await tester.pump(const Duration(milliseconds: 1499));
+        expect(find.text('Command One'), findsOneWidget);
+
+        fakeNow = fakeNow.add(const Duration(milliseconds: 1));
+        await tester.pump(const Duration(milliseconds: 1));
+        await tester.pump();
+
+        // Command Two is immediately displayed with full 60s TTL (NOT 20s!) and no queue badge.
+        expect(find.text('Command Two'), findsOneWidget);
+        expect(find.byKey(const Key('approval_queue_badge')), findsNothing);
+        expect(find.text('剩餘 60s'), findsOneWidget);
+        expect(
+          channel.sentJsonMessages.where(
+            (Map<String, Object?> m) =>
+                m['type'] == 'approval_displayed' &&
+                m['approval_ref'] == 'ref-2',
+          ),
+          hasLength(1),
+        );
+
+        // Let Command Two expire after 60s -> amber warning banner -> auto-dismisses at 3.0s.
+        fakeNow = fakeNow.add(const Duration(seconds: 60));
+        await tester.pump(const Duration(seconds: 1));
+        expect(find.text('已逾時失效，請於電腦處理'), findsOneWidget);
+        final expIcon = tester.widget<Icon>(
+          find.descendant(
+            of: find.byKey(const Key('approval_status_banner')),
+            matching: find.byType(Icon),
+          ),
+        );
+        expect(expIcon.color, DarkGlassPalette.warningGlow);
+
+        await tester.pump(const Duration(milliseconds: 2999));
+        expect(find.byKey(const Key('approval_overlay_root')), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 1));
+        await tester.pump();
+        expect(find.byKey(const Key('approval_overlay_root')), findsNothing);
+        expect(find.byType(BackdropFilter), findsNothing);
+        expect(tester.takeException(), isNull);
       } finally {
         await tester.pumpWidget(const SizedBox.shrink());
         controller.dispose();

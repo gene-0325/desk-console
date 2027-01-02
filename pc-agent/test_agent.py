@@ -123,6 +123,7 @@ def test_valid_hello_sends_welcome_v03_and_action_result():
         welcome = websocket.receive_json()
         assert welcome["type"] == "welcome"
         assert welcome["protocol_version"] == "0.8"
+        assert welcome["pending_approval_refs"] == []
         assert websocket.receive_json()["type"] == "agy_usage"
         assert welcome["theme"] == DEFAULT_THEME
         assert welcome["buttons"] == [
@@ -1768,3 +1769,73 @@ def test_put_api_buttons_folder_validation_warnings_persistence_and_ws_sync(tmp_
         "target": missing_exe,
         "args": ["--check"],
     }
+
+
+def test_ws_approval_displayed_handles_valid_duplicate_and_malformed_messages_silently(tmp_path):
+    cfg = sample_config(tmp_path / "config.yaml")
+    cfg["approvals"] = {"relay_token": "agent-relay-tok-123", "ttl_seconds": 60, "auto_deny_on_timeout": False}
+    usage = AgyUsageCache(fetch=lambda: [], time_fn=time.monotonic)
+    usage.fetch_now()
+    app = create_app(
+        cfg,
+        agy_usage_cache=usage,
+        audit_log_path=tmp_path / "audit" / "approvals.jsonl",
+        approval_expiry_interval=10.0,
+    )
+    local = TestClient(app, client=("127.0.0.1", 6400))
+    auth = {"X-Relay-Token": "agent-relay-tok-123"}
+
+    with local.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "hello", "token": "test-secret", "protocol_version": "0.8"})
+        assert ws.receive_json()["type"] == "welcome"
+        assert ws.receive_json()["type"] == "agy_usage"
+
+        # Create two approvals so second starts queued (displayed_activated=False)
+        r1 = local.post(
+            "/api/approvals",
+            json={
+                "source": "orca_worker",
+                "agent": "antigravity",
+                "session_label": "desk",
+                "kind": "command",
+                "title": "First",
+                "full_content": "echo 1",
+                "content_complete": True,
+            },
+            headers=auth,
+        )
+        r2 = local.post(
+            "/api/approvals",
+            json={
+                "source": "orca_worker",
+                "agent": "antigravity",
+                "session_label": "desk",
+                "kind": "command",
+                "title": "Second",
+                "full_content": "echo 2",
+                "content_complete": True,
+            },
+            headers=auth,
+        )
+        assert r1.status_code == 200 and r2.status_code == 200
+        ref2 = r2.json()["approval_ref"]
+        assert ws.receive_json()["type"] == "approval_request"
+        assert ws.receive_json()["type"] == "approval_request"
+
+        # Malformed / unknown approval_displayed messages are ignored silently without error frames
+        for bad_msg in [
+            {"type": "approval_displayed"},
+            {"type": "approval_displayed", "approval_ref": None},
+            {"type": "approval_displayed", "approval_ref": 12345},
+            {"type": "approval_displayed", "approval_ref": "   "},
+            {"type": "approval_displayed", "approval_ref": "nonexistent_ref"},
+        ]:
+            ws.send_json(bad_msg)
+
+        # Valid approval_displayed activates queued record silently (no reply frame)
+        ws.send_json({"type": "approval_displayed", "approval_ref": ref2})
+        ws.send_json({"type": "ping", "timestamp": 555})
+        assert ws.receive_json() == {"type": "pong", "timestamp": 555}
+
+        status2 = local.get(f"/api/approvals/{ref2}", headers=auth).json()
+        assert status2["displayed_activated"] is True
