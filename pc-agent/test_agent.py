@@ -122,7 +122,7 @@ def test_valid_hello_sends_welcome_v03_and_action_result():
         )
         welcome = websocket.receive_json()
         assert welcome["type"] == "welcome"
-        assert welcome["protocol_version"] == "0.8"
+        assert welcome["protocol_version"] == "0.9"
         assert welcome["pending_approval_refs"] == []
         assert websocket.receive_json()["type"] == "agy_usage"
         assert welcome["theme"] == DEFAULT_THEME
@@ -812,7 +812,7 @@ def test_websocket_live_metrics_broadcast_authenticated_only():
             ws_auth.send_json({"type": "hello", "token": "test-secret", "protocol_version": "0.2"})
             welcome = ws_auth.receive_json()
             assert welcome["type"] == "welcome"
-            assert welcome["protocol_version"] == "0.8"
+            assert welcome["protocol_version"] == "0.9"
             assert ws_auth.receive_json()["type"] == "agy_usage"
 
             with client.websocket_connect("/ws") as ws_unauth:
@@ -1189,7 +1189,7 @@ def test_websocket_live_ai_sessions_broadcast_authenticated_only():
             ws_auth.send_json({"type": "hello", "token": "test-secret", "protocol_version": "0.4"})
             welcome = ws_auth.receive_json()
             assert welcome["type"] == "welcome"
-            assert welcome["protocol_version"] == "0.8"
+            assert welcome["protocol_version"] == "0.9"
             assert ws_auth.receive_json()["type"] == "agy_usage"
 
             with client.websocket_connect("/ws") as ws_unauth:
@@ -1260,7 +1260,7 @@ def test_legacy_config_without_kind_or_children_loads_displays_and_executes(tmp_
     with local.websocket_connect("/ws") as ws:
         ws.send_json({"type": "hello", "token": "legacy-v05-token", "protocol_version": "0.5"})
         welcome = ws.receive_json()
-        assert welcome["protocol_version"] == "0.8"
+        assert welcome["protocol_version"] == "0.9"
         assert ws.receive_json()["type"] == "agy_usage"
         assert welcome["buttons"] == [
             {"id": "browser", "kind": "action", "label": "Browser", "icon": "🌐", "color": "#2563EB"},
@@ -1365,7 +1365,7 @@ def test_folder_config_sanitizes_ws_display_executes_children_and_blocks_folder_
     with local.websocket_connect("/ws") as ws:
         ws.send_json({"type": "hello", "token": "folder-secret-token", "protocol_version": "0.6"})
         welcome = ws.receive_json()
-        assert welcome["protocol_version"] == "0.8"
+        assert welcome["protocol_version"] == "0.9"
         assert ws.receive_json()["type"] == "agy_usage"
 
         assert welcome["buttons"] == [

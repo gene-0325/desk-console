@@ -2,21 +2,24 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import 'package:desk_console/utils/approval_completeness.dart';
 import 'package:desk_console/utils/approval_hash.dart';
 
-/// Protocol constants aligned with `shared/protocol.md` (Protocol v0.8).
+/// Protocol constants aligned with `shared/protocol.md` (Protocol v0.9).
 abstract final class ProtocolConstants {
   static const String appVersion = '0.1.0';
-  static const String protocolVersion = '0.8';
+  static const String protocolVersion = '0.9';
   static const int closeCodeNormal = 1000;
   static const int closeCodeUnauthorized = 4001;
 }
 
 /// Standard `approval_result.outcome` and `approval_resolved.outcome` values
-/// from `shared/protocol.md` §13.4 (Protocol v0.8).
+/// from `shared/protocol.md` §13.4 (Protocol v0.9).
 abstract final class ApprovalOutcome {
   static const String denyRequested = 'deny_requested';
+  static const String allowRequested = 'allow_requested';
   static const String denied = 'denied';
+  static const String allowed = 'allowed';
   static const String expired = 'expired';
   static const String alreadyResolved = 'already_resolved';
   static const String allowDisabled = 'allow_disabled';
@@ -24,16 +27,25 @@ abstract final class ApprovalOutcome {
   static const String deliveryFailed = 'delivery_failed';
   static const String unknownRef = 'unknown_ref';
 
-  /// Returns `false` only for the intermediate `deny_requested` state;
-  /// all other known and unknown outcomes are treated as terminal (fail-closed).
-  static bool isTerminalOutcome(String outcome) => outcome != denyRequested;
+  /// Returns `false` only for intermediate two-phase states (`deny_requested`
+  /// and `allow_requested`); all other known and unknown outcomes are treated
+  /// as terminal (fail-closed).
+  static bool isTerminalOutcome(String outcome) =>
+      outcome != denyRequested && outcome != allowRequested;
 
   /// Returns `true` for failure outcomes (`delivery_failed`, `invalid_hash`,
   /// `allow_disabled`, `unknown_ref`) and any unknown outcome outside
-  /// `denied` / `expired` / `already_resolved` / `deny_requested` (fail-closed).
+  /// `allowed` / `denied` / `expired` / `already_resolved` / `deny_requested` /
+  /// `allow_requested` (fail-closed).
   static bool isFailureOutcome(String outcome) {
     return switch (outcome) {
-      denied || expired || alreadyResolved || denyRequested => false,
+      allowed ||
+      denied ||
+      expired ||
+      alreadyResolved ||
+      denyRequested ||
+      allowRequested =>
+        false,
       _ => true,
     };
   }
@@ -1419,11 +1431,13 @@ class PongMessage extends ProtocolMessage {
 }
 
 /// Server -> Client AI approval notification (`type: "approval_request"`,
-/// Protocol v0.8 §13.4).
+/// Protocol v0.9 §13.4).
 ///
-/// Independently verifies `content_sha256` on receipt per Jun's Condition #2
-/// (`shared/protocol.md` §13.3). If verification fails, [hashValid] is `false`
-/// and the UI MUST lock all action buttons immediately.
+/// Independently verifies `content_sha256` (§13.3) AND client-side fail-closed
+/// completeness (Plan B2) on receipt. If hash verification fails, [hashValid]
+/// is `false` and the UI MUST lock all action buttons immediately. If either
+/// server or client completeness fails, [effectiveContentComplete] is `false`
+/// and [canAllow] is forced `false`.
 @immutable
 class ApprovalRequestMessage extends ProtocolMessage {
   ApprovalRequestMessage({
@@ -1459,6 +1473,11 @@ class ApprovalRequestMessage extends ProtocolMessage {
           kind: kind,
           title: title,
           fullContent: fullContent,
+        ),
+        localCompletenessResult = ApprovalCompleteness.evaluate(
+          kind: kind,
+          title: title,
+          fullContent: fullContent,
         );
 
   final String approvalRef;
@@ -1485,6 +1504,36 @@ class ApprovalRequestMessage extends ProtocolMessage {
   /// `true` iff [contentSha256] is a valid 64-char lowercase hex string AND
   /// exactly matches [computedContentSha256].
   final bool hashValid;
+
+  /// Result of independent client-side fail-closed completeness verification.
+  final ApprovalCompletenessResult localCompletenessResult;
+
+  /// `true` iff independent mobile completeness verification passed.
+  bool get localCompletenessOk => localCompletenessResult.isComplete;
+
+  /// Optional reason code when [localCompletenessOk] is `false`.
+  String? get localCompletenessFailureReason => localCompletenessResult.reason;
+
+  /// Dual-end fail-closed completeness: both server AND client must agree.
+  bool get effectiveContentComplete => contentComplete && localCompletenessOk;
+
+  /// `true` iff [kind] is eligible for remote Allow (`command` or `file_edit`).
+  bool get isAllowEligibleKind => ApprovalCompleteness.isAllowEligibleKind(kind);
+
+  /// `true` iff the server included `"allow"` in [allowedActions].
+  bool get serverAllowsAction =>
+      allowedActions.contains(ApprovalDecisionMessage.decisionAllow);
+
+  /// Client-side Allow eligibility enforcing dual-end consistency:
+  /// server permits `"allow"`, kind is `command`/`file_edit`, both server and
+  /// client agree content is complete, and canonical SHA-256 verification passed.
+  bool get canAllow => ApprovalCompleteness.canAllow(
+        allowedActions: allowedActions,
+        kind: kind,
+        serverContentComplete: contentComplete,
+        localCompletenessOk: localCompletenessOk,
+        hashValid: hashValid,
+      );
 
   /// Server-relative TTL remaining at the instant the message was pushed
   /// (`expiresAt - serverNow`, clamped to `>= Duration.zero`).
@@ -1680,30 +1729,47 @@ class ApprovalDisplayedMessage extends ProtocolMessage {
   int get hashCode => approvalRef.hashCode;
 }
 
-/// Client -> Server Stage A deny-only approval decision
-/// (`type: "approval_decision"`, Protocol v0.8 §13.4).
+/// Client -> Server approval decision (`type: "approval_decision"`,
+/// Protocol v0.9 §13.4).
 ///
-/// Stage A strictly enforces `decision: "deny"` — this class cannot construct
-/// or serialize an `"allow"` decision.
+/// Strictly whitelists [decision] to `"deny"` or `"allow"`; any other value
+/// throws an [ArgumentError].
 @immutable
 class ApprovalDecisionMessage extends ProtocolMessage {
-  const ApprovalDecisionMessage({
+  ApprovalDecisionMessage({
     required this.requestId,
     required this.approvalRef,
     required this.contentSha256,
-    this.reason = defaultReason,
-  });
+    this.decision = decisionDeny,
+    String? reason,
+  }) : reason = reason ??
+            (decision == decisionAllow
+                ? defaultAllowReason
+                : defaultDenyReason) {
+    if (!validDecisions.contains(decision)) {
+      throw ArgumentError.value(
+        decision,
+        'decision',
+        'Decision must be either "$decisionDeny" or "$decisionAllow".',
+      );
+    }
+  }
 
   static const String decisionDeny = 'deny';
+  static const String decisionAllow = 'allow';
+  static const Set<String> validDecisions = <String>{
+    decisionDeny,
+    decisionAllow,
+  };
   static const String defaultReason = 'Denied from desk-console';
+  static const String defaultDenyReason = defaultReason;
+  static const String defaultAllowReason = 'Allowed from desk-console';
 
   final String requestId;
   final String approvalRef;
   final String contentSha256;
+  final String decision;
   final String reason;
-
-  /// Always `"deny"` in Stage A.
-  String get decision => decisionDeny;
 
   @override
   String get type => 'approval_decision';
@@ -1713,7 +1779,7 @@ class ApprovalDecisionMessage extends ProtocolMessage {
         'type': type,
         'request_id': requestId,
         'approval_ref': approvalRef,
-        'decision': decisionDeny,
+        'decision': decision,
         'content_sha256': contentSha256,
         'reason': reason,
       };
@@ -1725,15 +1791,20 @@ class ApprovalDecisionMessage extends ProtocolMessage {
     final contentSha256 = _asString(json['content_sha256']);
     if (requestId == null ||
         approvalRef == null ||
-        decision != decisionDeny ||
+        decision == null ||
+        !validDecisions.contains(decision) ||
         contentSha256 == null) {
       return null;
     }
-    final reason = _asString(json['reason']) ?? defaultReason;
+    final defaultForDecision = decision == decisionAllow
+        ? defaultAllowReason
+        : defaultDenyReason;
+    final reason = _asString(json['reason']) ?? defaultForDecision;
     return ApprovalDecisionMessage(
       requestId: requestId,
       approvalRef: approvalRef,
       contentSha256: contentSha256,
+      decision: decision,
       reason: reason,
     );
   }
@@ -1744,12 +1815,14 @@ class ApprovalDecisionMessage extends ProtocolMessage {
     return other is ApprovalDecisionMessage &&
         other.requestId == requestId &&
         other.approvalRef == approvalRef &&
+        other.decision == decision &&
         other.contentSha256 == contentSha256 &&
         other.reason == reason;
   }
 
   @override
-  int get hashCode => Object.hash(requestId, approvalRef, contentSha256, reason);
+  int get hashCode =>
+      Object.hash(requestId, approvalRef, decision, contentSha256, reason);
 }
 
 /// Server -> Client acknowledgement for an `approval_decision`

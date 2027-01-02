@@ -1,6 +1,6 @@
-# desk-console 通訊協定規格（Protocol v0.8）
+# desk-console 通訊協定規格（Protocol v0.9）
 
-> 狀態：正式實作規範（對應 M0＋M1＋M1.5＋M2＋M3＋Antigravity 額度顯示＋按鈕資料夾＋自定義按鈕 icon 圖片＋包 4 階段 A 通知與單鍵拒絕，向下相容 v0.2–v0.7）
+> 狀態：正式實作規範（對應 M0＋M1＋M1.5＋M2＋M3＋Antigravity 額度顯示＋按鈕資料夾＋自定義按鈕 icon 圖片＋包 4 階段 A/B 通知、單鍵拒絕與受控條件式遠端允許，向下相容 v0.2–v0.8）
 > 適用對象：`pc-agent/`（Windows Python 服務）、`app/`（Flutter 手機端）、`admin/`（電腦端編輯器介面）與社群第三方相容實作
 
 本文件定義 `desk-console` 手機端（Client）與電腦端服務（Server / `pc-agent`）之間的區網 WebSocket 通訊協定，以及 M1.5 新增之**僅限本機（localhost-only）**管理 HTTP API。核心原則為**「手機只負責顯示與觸控，電腦端負責執行白名單動作與讀取系統數據」**——手機端永遠不傳送可執行檔路徑、系統指令、命令列參數或網址。
@@ -20,8 +20,8 @@
 
 ### 向前與向下相容原則
 
-- **v0.7 向下相容 v0.2–v0.6**：
-  - `hello.protocol_version` 為 `"0.2"`–`"0.6"` 或省略時，Server 仍允許連線並正常運作。
+- **v0.9 向下相容 v0.2–v0.8**：
+  - `hello.protocol_version` 為 `"0.2"`–`"0.8"` 或省略時，Server 仍允許連線並正常運作。
   - `config.yaml` 中舊格式按鈕省略 `kind`、`children` 或 `icon_image` 時，Server 一律視為一般動作按鈕（`kind: "action"`、使用 `icon` emoji），既有設定不需修改即可照常運作。
   - `welcome.theme` 與 `buttons_updated.theme` 為選配欄位；若未提供，Client 套用內建預設主題（`style: "dark_glass"`, `accent: "#38BDF8"`）。
   - 舊版 Client 若未實作 `buttons_updated`、`metrics`、`ai_sessions`、`agy_usage`、`kind: "folder"` 或 `icon_image`，應依向前相容原則安全忽略，不可中斷連線。
@@ -903,21 +903,31 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
 
 ---
 
-## 13. AI 權限請求通知與單鍵拒絕（Phase A: Notification + Deny-Only — Protocol v0.8 正式實作）
+## 13. AI 權限請求批核（Phase A Deny-Only → Phase B 方案 B2 受控條件式遠端 Allow — Protocol v0.9 正式實作）
 
-> **狀態：正式實作規範（Protocol v0.8 — 階段 A 通知＋Deny-only，已通過 Jun 審核並納入 3 項安全條件）**
-> 本節定義包 4 低風險 **階段 A（通知＋Deny-only）** 之通訊協定、本機中繼 API、雜湊規範、安全邊界、本機稽核紀錄與驗收標準。**階段 A 嚴禁自行開放 Allow，Allow 是否開放須待階段 A 實機驗收完成後由 Jun 另行決定。**
+> **狀態：正式實作規範（Protocol v0.9 — 向下相容 v0.8 階段 A，新增階段 B 方案 B2 受控條件式遠端 Allow）**
+> 本節定義包 4 **階段 A（通知＋Deny-only）** 與 **階段 B（方案 B2：受控條件式遠端 Allow）** 之通訊協定、雙重條件內容完整性驗證、本機中繼 API、兩階段誠實狀態機、CAS 守衛、雜湊規範、本機稽核紀錄與手機端防誤觸規範。
 
 ### 13.1 範圍與安全紅線（強制約束）
 
 1. **嚴格範圍限定**：
    - 僅涵蓋透過 Orca orchestration 派出、具 Dispatch ID 與 escalation approval ID 的受監管 worker；不涵蓋一般手動 Orca 對話、bot 聊天室或獨立 Codex TUI/exec。
-   - **禁止偽造身分**：`pc-agent` 不得冒充任何 coordinator 的 `--from` handle 呼叫 `orca orchestration deny`；必須由真正的 **coordinator**（如派工主召）透過僅限本機（localhost-only）管理 API 與 `pc-agent` 協作中繼。
-2. **階段 A 嚴格為 Deny-only（不開放 Allow）**：
-   - 不需且不可自行在 Orca 開啟全域「Let coordinators approve worker permission prompts」設定。
-   - 手機端僅呈現**完整請求內容通知**與**單鍵拒絕（Deny）**；任何 `decision != "deny"`（包含 `"allow"`）在階段 A 後端一律強制拒絕並回傳 `outcome: "allow_disabled"`，並寫入本機稽核紀錄。
-3. **Fail-Closed 鐵律**：
-   - 任何異常、逾時、斷線、token 驗證失敗、hash 不符、coordinator 離線或 CLI 送不回去，**絕不預設允許**；未成功拒絕之請求僅保留在電腦端等待真人手動處理。
+   - **禁止偽造身分**：`pc-agent`（包含 `orca_watcher.py` 與 `relay_bridge.py`）絕不得冒充任何 coordinator 的 `--from` handle 呼叫 `orca orchestration approve` 或 `deny`；必須由真正的 **coordinator**（如派工主召）以自身真實身分執行並透過僅限本機（localhost-only）管理 API 與 `pc-agent` 協作中繼。
+2. **階段 B 方案 B2：受控條件式遠端 Allow（可一鍵退回 Deny-only）**：
+   - `config.yaml` 之 `approvals.allow_enabled`（布林，預設 `true`；設為 `false` 即全域切換回階段 A 嚴格 Deny-only）。
+   - **嚴格資格閘門**：僅當同時滿足 `allow_enabled == true`、`kind in ("command", "file_edit")` 且經後端獨立複驗 **`content_complete == true`** 時，該筆請求才下發 `allowed_actions: ["allow", "deny"]`；否則一律鎖死為 `allowed_actions: ["deny"]`。
+   - 若請求不具 Allow 資格、或 `allow_enabled == false`，任何 `decision == "allow"`（或非 `"deny"` 決定）後端一律強制拒收並回傳 `outcome: "allow_disabled"`、寫入稽核 `event: "allow_blocked"`。
+3. **Fail-Closed 鐵律與雙重條件 `content_complete` 判定（`evaluate_content_completeness`）**：
+   - 任何異常、逾時、斷線、token 驗證失敗、hash 不符、內容截斷、diff hunk 行數不吻合、coordinator 離線或 CLI 送不回去，**絕不預設允許、絕不假裝已允許或已拒絕**；未完成之請求僅保留在電腦端等待真人手動處理。
+   - **後端獨立複驗（不盲信呼叫端 `content_complete=true`）**：`orca_watcher`、`relay_bridge` 與 `ApprovalStore.create_approval` 共用 `evaluate_content_completeness(kind, title, detail, full_content)`：
+     1. **空白／省略號／長度門檻（適用所有類型）**：
+        - `title` 或 `full_content` 為空或純空白 → `(false, "empty_content")`。
+        - `title`、`detail`（若非 `null`）或 `full_content` 結尾為 `\u2026`（`…`）→ `(false, "ellipsis_truncated")`。
+        - `len(title) >= 2000`，或 `detail != null && len(detail) >= 2000`，或 `detail == null && len(full_content) >= 2000` → `(false, "length_cap_reached")`。
+     2. **Unified Diff Hunk 行數核對（針對 `kind == "file_edit"`）**：
+        - 優先解析 `detail`（若未單獨提供則解析 `full_content`）；找不到任何 `@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@` 標頭 → `(false, "missing_diff_hunk")`。
+        - 逐一驗證每個 hunk：`-` 開頭（排除 `--- `）計入 `actual_old`、`+` 開頭（排除 `+++ `）計入 `actual_new`、空白 `" "` 開頭同時計入兩者、`\ No newline at end of file` 略過不計、其他非 diff 行不計入；任一 hunk 不符 `actual_old == old_count && actual_new == new_count` → `(false, "diff_hunk_mismatch")`。
+     - 呼叫端傳入 `content_complete=false` 或後端複驗未過，皆強制 `content_complete=false` 與 `allowed_actions=["deny"]`。
 4. **完整內容與雙端防竄改校驗（`content_sha256`）**：
    - 推播給手機的請求必須攜帶完整可檢視內容（`full_content`，例如完整待執行指令或檔案變更說明）與 `content_sha256` 校驗碼，不可僅顯示簡短標題。
    - **雙端皆須驗證（不可只靠後端）**：手機端收到 `approval_request` 後必須先依第 13.3 節規範自行重算 `content_sha256` 並與 Server 傳來之值比對；**若驗證失敗，手機端必須立即鎖死所有操作按鈕並顯示醒目警告**（不可開放點擊），並於送出 `approval_decision` 時原樣帶回 `content_sha256` 供後端二次驗證（不符則後端拒收 `outcome: "invalid_hash"` 並寫稽核）。
@@ -925,13 +935,15 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
    - **本機中繼 API 強制驗證呼叫者身分**：`/api/approvals`、`/api/approvals/{approval_ref}`、`/api/approvals/{approval_ref}/resolved` 除強制 **localhost-only**（非 loopback 一律 `403`）外，**必須驗證專屬本機中繼憑證**（標頭 `X-Relay-Token: <relay_token>` 或 `Authorization: Bearer <relay_token>`，對應 `config.yaml` 之 `approvals.relay_token`，以常數時間 `hmac.compare_digest` 比對；缺少或錯誤一律回傳 HTTP `401 Unauthorized`），杜絕任意本機程式未經授權偽造 POST 批核請求。`approvals.relay_token` 絕不可出現在 `/api/buttons` 回應、WebSocket 訊息、日誌或稽核檔中。
    - `pc-agent` ↔ 手機端僅走既有區網 WebSocket（`hello` 常數時間 `server.token` 驗證）。
    - **不可猜測的 `approval_ref`**：由 `pc-agent` 使用密碼學安全亂數產生（`secrets.token_hex(16)`，128-bit 隨機 32 字元小寫 hex，嚴禁使用遞增序號或可預測值），**且嚴禁將 Orca 原始 `approval_id`（可選傳入為本機 `source_approval_id`）、本機敏感路徑憑證或任何 token 透過 WebSocket 外送給手機端**。Orca 原始 `approval_id` 僅允許留存於電腦本機記憶體、本機稽核檔 `pc-agent/audit/approvals.jsonl` 與本機橋接狀態檔 `pc-agent/audit/relay_bridge_state.json`。
-   - **兩階段拒絕狀態機與單次決定不可重複（Two-Phase Deny & One-Shot Invariant）**：每筆 `approval_ref` 最多僅能受理一次手機端決定。手機點按拒絕並通過驗證後，先進入中間態 **`deny_requested`**（**禁止假裝已拒絕**：不直接標記 `denied`，亦不廣播 `approval_resolved(outcome="denied")`），待電腦端真正執行 `orca orchestration deny` 並呼叫 `/resolved` 回報真實結果後，才進入終態（`denied` / `expired` / `already_resolved` / `delivery_failed`）並廣播 `approval_resolved`。一旦進入 `deny_requested` 或任何終態，後續重複的 `approval_decision` 皆須立即拒絕（`expired` 回 `"expired"`，其餘回 `"already_resolved"`）並寫入本機稽核紀錄。
-6. **逾時自動失效（預設 60 秒）**：
+   - **兩階段誠實狀態機與單次決定不可重複（Two-Phase Honest State Machine & One-Shot Invariant）**：每筆 `approval_ref` 最多僅能受理一次手機端決定。手機送出合法 `"deny"` 或 `"allow"` 並通過驗證後，先進入中間態 **`deny_requested`** 或 **`allow_requested`**（**禁止假裝已執行**：不直接標記終態，亦不廣播 `approval_resolved`），待電腦端真正執行 `orca orchestration deny`／`approve` 並呼叫 `/resolved` 回報真實結果後，才進入終態（`allowed` / `denied` / `expired` / `already_resolved` / `delivery_failed`）並廣播 `approval_resolved`。一旦進入中間態或任何終態，後續重複的 `approval_decision` 皆須立即拒絕（`expired` 回 `"expired"`，其餘回 `"already_resolved"`）並寫入本機稽核紀錄。
+6. **逾時自動失效（預設 60 秒＋執行緩衝窗 60 秒）**：
    - 單筆批核請求預設存活時間（TTL）為 **`60` 秒**（可於 `config.yaml` 的 `approvals.ttl_seconds` 設定，限定範圍 `30`–`120` 秒）。
-   - **雙重逾時鎖定（涵蓋 `pending` 與 `deny_requested`）**：
+   - **三重逾時鎖定（涵蓋 `pending`、`deny_requested` 與 `allow_requested`）**：
      - Server 以單調時鐘（`time.monotonic()`）與 `expires_at` 判定：
        - 若到期時原為 `pending` → 轉終態 `expired`、寫稽核 `event: "expired"`、喚醒等待者、廣播 `approval_resolved`（`outcome: "expired"`）。
-       - 若請求由 `pending` 轉入 `deny_requested`，後端將到期時間延長至 `max(原到期時間, now + 60s)` 作為電腦端執行緩衝窗（防止倒數尾聲才按 Deny 導致競態）；若超過緩衝窗仍未收到 `/resolved`，轉終態 `delivery_failed`（`message`: `"電腦端未於時限內完成拒絕，請直接於電腦端處理"`）、寫稽核 `event: "deny_failed"`、喚醒等待者、廣播 `approval_resolved`（`outcome: "delivery_failed"`），**絕不假裝已拒絕**。
+       - 若請求由 `pending` 轉入 `deny_requested` 或 `allow_requested`，後端將到期時間延長至 `max(原到期時間, now + 60s)` 作為電腦端執行緩衝窗（防止倒數尾聲才送決定導致競態）；若超過緩衝窗仍未收到 `/resolved`：
+         - `deny_requested` → 轉終態 `delivery_failed`（`message`: `"電腦端未於時限內完成拒絕，請直接於電腦端處理"`）、寫稽核 `event: "deny_failed"`、廣播 `approval_resolved(outcome="delivery_failed")`。
+         - `allow_requested` → 轉終態 `delivery_failed`（`message`: `"電腦端未於時限內完成允許，請直接於電腦端處理"`）、寫稽核 `event: "allow_failed"`、廣播 `approval_resolved(outcome="delivery_failed")`，**絕不假裝已允許**。
      - 進入終態後收到任何決定一律拒收並寫稽核。
      - Client 以 `expires_at - server_now` 計算相對倒數（抵抗裝置時鐘偏差），並於**剩餘 3 秒**提前鎖定按鈕防網路延遲誤觸。
    - **預設逾時策略**：退回電腦端由真人處理（`auto_deny_on_timeout: false`），不自動放行、亦不擅自中斷 worker。
@@ -944,9 +956,9 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
 
 | 方法 | 路徑 | 權限 | 說明 |
 |---|---|---|---|
-| `POST` | `/api/approvals` | loopback + `relay_token` | Coordinator（或本機橋接腳本）註冊一筆新的待批核請求；可選帶入 `source_approval_id`（僅存於本機記憶體與本機稽核 `approvals.jsonl`，嚴禁經 WS 外送）；Server 產生 32 hex `approval_ref`、計算 `content_sha256`、寫入稽核（`event: "created"`, `outcome: "pending"`）並立即向所有已驗證手機廣播 `approval_request` |
-| `GET` | `/api/approvals/{approval_ref}` | loopback + `relay_token` | 查詢該筆請求目前狀態（`pending` / `deny_requested` / `denied` / `expired` / `already_resolved` / `delivery_failed`），支援選配 `?wait=1&timeout=25` 長輪詢；**一旦狀態離開 `pending`（進入 `deny_requested` 或任何終態）即立即喚醒返回** |
-| `POST` | `/api/approvals/{approval_ref}/resolved` | loopback + `relay_token` | Coordinator 回報電腦端已先行處理，或回報執行真實 `orca orchestration deny` 後的最終結果（合法 `outcome`：`denied` / `already_resolved` / `delivery_failed` / `expired`）。套用 **CAS 狀態守衛**（見下節） |
+| `POST` | `/api/approvals` | loopback + `relay_token` | Coordinator（或本機橋接腳本）註冊一筆新的待批核請求；可選帶入 `source_approval_id`（僅存於本機記憶體與本機稽核 `approvals.jsonl`，嚴禁經 WS 外送）與 `detail`；Server 獨立以 `evaluate_content_completeness` 複驗 `content_complete` 並計算 `allowed_actions`（`["allow", "deny"]` 或 `["deny"]`）、產生 32 hex `approval_ref`、計算 `content_sha256`、寫入稽核（`event: "created"`, `outcome: "pending"`）並立即向所有已驗證手機廣播 `approval_request` |
+| `GET` | `/api/approvals/{approval_ref}` | loopback + `relay_token` | 查詢該筆請求目前狀態（`pending` / `deny_requested` / `allow_requested` / `allowed` / `denied` / `expired` / `already_resolved` / `delivery_failed`），支援選配 `?wait=1&timeout=25` 長輪詢；**一旦狀態離開 `pending`（進入 `deny_requested`、`allow_requested` 或任何終態）即立即喚醒返回** |
+| `POST` | `/api/approvals/{approval_ref}/resolved` | loopback + `relay_token` | Coordinator 回報電腦端已先行處理，或回報執行真實 `orca orchestration approve`／`deny` 後的最終結果（合法 `outcome`：`allowed` / `denied` / `already_resolved` / `delivery_failed` / `expired`）。套用 **CAS 狀態守衛與 `allowed` 來源不變式**（見下節） |
 
 #### `POST /api/approvals` 請求與回應範例
 
@@ -974,6 +986,8 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
   "ok": true,
   "approval_ref": "7f3d2b908c1a4f129a3b1234567890ab",
   "content_sha256": "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8",
+  "content_complete": true,
+  "allowed_actions": ["allow", "deny"],
   "created_at": "2026-12-31T12:00:00Z",
   "expires_at": "2026-12-31T12:01:00Z",
   "notified_clients": 1,
@@ -983,16 +997,18 @@ M1.5 在 `pc-agent` 新增電腦端編輯器所需的靜態資源與管理 HTTP 
 }
 ```
 
-#### 方案 A+C 混合架構（唯讀觀察者秒推＋Coordinator 真實身分拒絕）
+#### 方案 A+C 混合架構（唯讀觀察者秒推＋Coordinator 真實身分執行）
 
-- **唯讀背景觀察者（`pc-agent/orca_watcher.py`）**：僅在有已驗證手機連線（`connected_clients > 0`）時，每 1 秒於背景執行緒呼叫唯讀 `orca orchestration inbox --limit 20 --full --json`（`shell=False`、啟動時建立基準線絕不重播歷史舊請求、失敗採 2s→30s 指數退避）。偵測到新 `open` escalation 即立刻建立紀錄並推播手機（1–2 秒內跳出遮罩）；偵測到電腦端 `worker-chat` 先行回答（`state: "answered"`）即立刻轉 `already_resolved` 並廣播鎖定關閉手機卡片。觀察者**嚴格唯讀，絕不執行 `orca orchestration deny`／`approve` 或偽造 `--from`**。
-- **Coordinator 接手拒絕（`relay_bridge.py`）**：Coordinator 收到 escalation 後呼叫 `relay_bridge.py forward`，透過 `source_approval_id` 跨路徑重用觀察者既有 `approval_ref`（`reused_existing: true`）：若 `status == "deny_requested"` 立即以自身真實身分執行 `orca orchestration deny` 並回報 `/resolved(denied)`；若 `status == "pending"` 則啟動 `wait` 長輪詢等待手機操作。若觀察者看到 `outcome.by != "worker-chat"` 且紀錄已為 `deny_requested`，不會搶先改寫為 `already_resolved`，確保 coordinator 的 `/resolved(denied)` 正常完成終態廣播。
+- **唯讀背景觀察者（`pc-agent/orca_watcher.py`）**：僅在有已驗證手機連線（`connected_clients > 0`）時，每 1 秒於背景執行緒呼叫唯讀 `orca orchestration inbox --limit 20 --full --json`（`shell=False`、啟動時建立基準線絕不重播歷史舊請求、失敗採 2s→30s 指數退避）。偵測到新 `open` escalation 即以 `evaluate_content_completeness` 評估完整性後建立紀錄並推播手機（1–2 秒內跳出遮罩）；偵測到電腦端 `worker-chat` 先行回答（`state: "answered"`）即立刻轉 `already_resolved` 並廣播鎖定關閉手機卡片。觀察者**嚴格唯讀，絕不執行 `orca orchestration deny`／`approve` 或偽造 `--from`**。
+- **Coordinator 接手執行（`relay_bridge.py`）**：Coordinator 收到 escalation 後呼叫 `relay_bridge.py forward`，透過 `source_approval_id` 跨路徑重用觀察者既有 `approval_ref`（`reused_existing: true`）：若 `status == "deny_requested"` 立即執行 `orca orchestration deny`＋`resolve --outcome denied`；若 `status == "allow_requested"` 立即執行 `orca orchestration approve`＋`resolve --outcome allowed`；若 `status == "pending"` 則啟動 `wait` 長輪詢等待手機操作（`action: "deny"`／`"allow"`／`"noop"`）。若觀察者看到 `outcome.by != "worker-chat"` 且紀錄已為 `deny_requested` 或 `allow_requested`，不會搶先改寫為 `already_resolved`，確保 coordinator 的 `/resolved(denied|allowed)` 正常完成終態廣播。
 
-#### `POST /api/approvals/{approval_ref}/resolved` CAS 狀態守衛規則
+#### `POST /api/approvals/{approval_ref}/resolved` CAS 狀態守衛與 `allowed` 安全不變式
 
-- **合法 `outcome`**：`"denied"`、`"already_resolved"`、`"delivery_failed"`、`"expired"`（其餘值一律回傳 HTTP `400 Bad Request`）。
+- **合法 `outcome`**：`"allowed"`、`"denied"`、`"already_resolved"`、`"delivery_failed"`、`"expired"`（其餘值一律回傳 HTTP `400 Bad Request`）。
+- **關鍵安全不變式（禁止無授權偽造 `allowed`）**：
+  - `outcome == "allowed"` **僅允許**從 `record.status == "allow_requested"` 轉入！若於 `pending` 或 `deny_requested` 狀態呼叫 `/resolved(outcome="allowed")`，後端一律拒絕回傳 **`409 Conflict`** 並寫入稽核 `event: "allow_blocked"`，嚴防未經手機合法 Allow 決定即偽造 `allowed` 紀錄。
 - **狀態轉換守衛（Compare-And-Swap）**：
-  1. 若目前狀態為 **`pending`** 或 **`deny_requested`**：允許轉入該終態，設定 `resolved_at`、喚醒所有等待者、寫入稽核（`denied` 寫 `event: "denied"`、`already_resolved` 寫 `event: "already_resolved"`、`expired` 寫 `event: "expired"`、`delivery_failed` 於原狀態為 `deny_requested` 時寫 `event: "deny_failed"` 否則寫 `event: "delivery_failed"`），並廣播 `approval_resolved`。回傳 `200 OK`（`idempotent: false`）。
+  1. 若目前狀態為 **`pending`**、**`deny_requested`** 或 **`allow_requested`**（且符合上述 `allowed` 不變式）：允許轉入該終態，設定 `resolved_at`、喚醒所有等待者、寫入稽核（`allowed` 寫 `event: "allowed"`、`denied` 寫 `event: "denied"`、`already_resolved` 寫 `event: "already_resolved"`、`expired` 寫 `event: "expired"`、`delivery_failed` 依原狀態寫 `event: "allow_failed"`／`"deny_failed"`／`"delivery_failed"`），並廣播 `approval_resolved`。回傳 `200 OK`（`idempotent: false`）。
   2. 若目前已處於**相同終態**（`record.outcome == outcome`）：冪等回傳 **`200 OK`**（`idempotent: true`、`notified_clients: 0`），**不覆蓋既有 `resolved_at`、不重複廣播 `approval_resolved`**。
   3. 若目前已處於**不同終態**（`record.outcome != outcome`）：拒絕覆寫，回傳 **`409 Conflict`**（`{"detail": "..."}`），保留既有終態不變。
 
@@ -1045,7 +1061,7 @@ content_sha256 = hashlib.sha256(buf).hexdigest()  # 64-char lowercase hex
   "full_content": "adb install -r build/app/outputs/flutter-apk/app-debug.apk",
   "content_complete": true,
   "content_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "allowed_actions": ["deny"],
+  "allowed_actions": ["allow", "deny"],
   "created_at": "2026-12-31T12:00:00Z",
   "expires_at": "2026-12-31T12:01:00Z",
   "server_now": "2026-12-31T12:00:00Z"
@@ -1055,16 +1071,16 @@ content_sha256 = hashlib.sha256(buf).hexdigest()  # 64-char lowercase hex
 | 欄位 | 型別 | 必填 | 說明 |
 |---|---|---|---|
 | `type` | string | 是 | 固定為 `"approval_request"` |
-| `approval_ref` | string | 是 | Server 產生之不透明 UUID（絕非 Orca 原始 `approval_id`） |
-| `source` | string | 是 | 請求來源，階段 A 固定 `"orca_worker"` |
+| `approval_ref` | string | 是 | Server 產生之不透明 32 hex（絕非 Orca 原始 `approval_id`） |
+| `source` | string | 是 | 請求來源，固定 `"orca_worker"` |
 | `agent` | string | 是 | Agent 類型（如 `"antigravity"`、`"codex"`） |
 | `session_label` | string | 是 | 簡短工作階段／工作區顯示標籤（不含個人路徑） |
 | `kind` | string | 是 | `"command"`、`"file_edit"` 或 `"other"` |
 | `title` | string | 是 | 簡短標題摘要 |
 | `full_content` | string | 是 | 完整待執行指令或變更內容（供手機完整捲動檢視） |
-| `content_complete` | boolean | 是 | 內容是否完整；若為 `false`，手機必須醒目標示「內容不完整」 |
-| `content_sha256` | string | 是 | `full_content`（UTF-8）之小寫十六進位 SHA-256 校驗碼 |
-| `allowed_actions` | string[] | 是 | 階段 A 固定為 `["deny"]`（絕不含 `"allow"`） |
+| `content_complete` | boolean | 是 | 經後端 `evaluate_content_completeness` 複驗之完整性旗標；若為 `false`，手機必須醒目標示「內容不完整」並鎖死 Allow |
+| `content_sha256` | string | 是 | 依第 13.3 節規範計算之 64 位小寫十六進位 SHA-256 校驗碼 |
+| `allowed_actions` | string[] | 是 | 僅當 `allow_enabled == true` 且 `kind in ("command", "file_edit")` 且 `content_complete == true` 時為 `["allow", "deny"]`；否則一律 `["deny"]` |
 | `created_at` | string | 是 | 建立時間（ISO-8601 UTC） |
 | `expires_at` | string | 是 | 逾時失效時間（ISO-8601 UTC） |
 | `server_now` | string | 是 | Server 推送當下時間（ISO-8601 UTC），供 Client 計算無時鐘偏差之相對倒數 |
@@ -1111,29 +1127,32 @@ content_sha256 = hashlib.sha256(buf).hexdigest()  # 64-char lowercase hex
 ```
 
 - `outcome` 枚舉值：
-  - `"deny_requested"`：手機端合法拒絕請求已受理並轉交電腦端執行（中間態；尚未進入終態，不廣播 `approval_resolved`，待電腦端真正完成 `orca orchestration deny` 並呼叫 `/resolved` 後才廣播最終結果）
+  - `"allow_requested"`：手機端合法允許請求已受理並轉交電腦端執行（中間態；尚未進入終態，不廣播 `approval_resolved`，待電腦端真正完成 `orca orchestration approve` 並呼叫 `/resolved(allowed)` 後才廣播最終結果）
+  - `"deny_requested"`：手機端合法拒絕請求已受理並轉交電腦端執行（中間態；尚未進入終態，不廣播 `approval_resolved`，待電腦端真正完成 `orca orchestration deny` 並呼叫 `/resolved(denied)` 後才廣播最終結果）
+  - `"allowed"`：已確認完成允許（終態，對應 `approval_resolved`，僅允許從 `allow_requested` 轉入）
   - `"denied"`：已確認完成拒絕（終態，對應 `approval_resolved`）
   - `"expired"`：請求已逾時失效，不可再批
-  - `"already_resolved"`：請求已處於 `deny_requested` 或已在電腦端／其他連線處理完畢
-  - `"allow_disabled"`：階段 A 停用 Allow，強制拒收
+  - `"already_resolved"`：請求已處於 `allow_requested`／`deny_requested` 或已在電腦端／其他連線處理完畢
+  - `"allow_disabled"`：`allow_enabled == false`、內容不完整或類型不允許，強制拒收 Allow（寫稽核 `event: "allow_blocked"`）
   - `"invalid_hash"`：`content_sha256` 與原請求不符，拒收
-  - `"delivery_failed"`：無法送達 coordinator／Orca，或 `deny_requested` 逾時未獲電腦端確認（fail-closed：絕不放行、絕不假裝已拒絕，請回電腦端處理）
+  - `"delivery_failed"`：無法送達 coordinator／Orca，或 `allow_requested`／`deny_requested` 逾時未獲電腦端確認（fail-closed：絕不放行、絕不假裝已執行，請回電腦端處理）
   - `"unknown_ref"`：無效或不存在的 `approval_ref`
 
-#### 兩階段拒絕狀態機總覽（禁止假裝已拒絕）
+#### 兩階段誠實批核狀態機總覽（禁止假裝已執行）
 
-1. **階段一（受理拒絕請求）**：手機送 `approval_decision { decision: "deny", content_sha256 }` → 後端驗證通過後由 `pending` 轉入中間態 **`deny_requested`**（`decision = "deny"`, `outcome = "deny_requested"`, `resolved_at = null`），寫稽核 `event: "deny_requested"`，僅回覆請求端 `approval_result(ok=true, outcome="deny_requested")`，**不廣播 `approval_resolved`**，並立即喚醒 `GET /api/approvals/{ref}?wait=1` 回傳 `status: "deny_requested"`。
-2. **階段二（電腦端真實執行並結案）**：Coordinator 以自身真實身分執行 `orca orchestration deny` 後呼叫 `POST /api/approvals/{ref}/resolved`：
-   - 成功 → `outcome: "denied"` → 轉終態 `denied`、寫稽核 `event: "denied"`、廣播 `approval_resolved(outcome="denied")`。
-   - 失敗（忙碌／額度不足／CLI 非 0／wait 異常）→ `outcome: "delivery_failed"` → 轉終態 `delivery_failed`、寫稽核 `event: "deny_failed"`（由 `deny_requested` 轉入）或 `event: "delivery_failed"`（由 `pending` 轉入）、廣播 `approval_resolved(outcome="delivery_failed")`。
+1. **階段一（受理手機決定）**：手機送 `approval_decision { decision: "deny" | "allow", content_sha256 }` → 後端驗證資格、`content_sha256` 與 TTL 後由 `pending` 轉入中間態 **`deny_requested`** 或 **`allow_requested`**（`resolved_at = null`，到期延長至 `max(原到期, now + 60s)`），寫稽核 `event: "deny_requested"` 或 `"allow_requested"`，僅回覆請求端 `approval_result(ok=true, outcome="deny_requested"|"allow_requested")`，**不廣播 `approval_resolved`**，並立即喚醒 `GET /api/approvals/{ref}?wait=1`。
+2. **階段二（電腦端真實執行並結案）**：Coordinator 以自身真實身分執行 `orca orchestration deny` 或 `approve` 後呼叫 `POST /api/approvals/{ref}/resolved`：
+   - 允許成功 → `outcome: "allowed"`（**僅限原狀態為 `allow_requested`**）→ 轉終態 `allowed`、寫稽核 `event: "allowed"`、廣播 `approval_resolved(outcome="allowed")`。
+   - 拒絕成功 → `outcome: "denied"` → 轉終態 `denied`、寫稽核 `event: "denied"`、廣播 `approval_resolved(outcome="denied")`。
+   - 失敗（忙碌／額度不足／CLI 非 0／wait 異常）→ `outcome: "delivery_failed"` → 轉終態 `delivery_failed`、寫稽核 `event: "allow_failed"`／`"deny_failed"`／`"delivery_failed"`、廣播 `approval_resolved(outcome="delivery_failed")`。
    - 電腦端已先回答 → `outcome: "already_resolved"` → 轉終態 `already_resolved`、寫稽核 `event: "already_resolved"`、廣播 `approval_resolved(outcome="already_resolved")`。
-   - TTL 逾時：`pending` 逾時 → `expired`（稽核 `expired`、廣播 `expired`）；`deny_requested` 進入後提供 60 秒執行緩衝窗（`max(原到期時間, now + 60s)`）防晚按競態，超過緩衝窗仍未完成 → `delivery_failed`（`message` 提示電腦端未於時限內完成拒絕，稽核 `deny_failed`、廣播 `delivery_failed`）。
+   - TTL 逾時：`pending` 逾時 → `expired`（稽核 `expired`、廣播 `expired`）；`deny_requested`／`allow_requested` 進入後提供 60 秒執行緩衝窗（`max(原到期時間, now + 60s)`）防晚按競態，超過緩衝窗仍未完成 → `delivery_failed`（稽核 `deny_failed`／`allow_failed`、廣播 `delivery_failed`）。
 
 #### 重連對帳欄位（`welcome.pending_approval_refs`）
 
-- 驗證通過後下發的 `welcome` 訊息包含 `pending_approval_refs: string[]`，列出 Server 目前所有處於 `pending` 或 `deny_requested` 的 `approval_ref`。
+- 驗證通過後下發的 `welcome` 訊息包含 `pending_approval_refs: string[]`，列出 Server 目前所有處於 `pending`、`deny_requested` 或 `allow_requested` 的 `approval_ref`。
 - 手機端斷線重連收到 `welcome` 時，凡本機暫存中不在 `pending_approval_refs` 內的殘留批核卡片應立即鎖定為已結案狀態。
-- Server 隨後補送之 `approval_request` **僅補送仍為 `pending` 者**，不將已處於 `deny_requested` 的請求重送成可再按的 `pending`。
+- Server 隨後補送之 `approval_request` **僅補送仍為 `pending` 者**，不將已處於 `deny_requested` 或 `allow_requested` 的請求重送成可再按的 `pending`。
 
 #### `approval_resolved`（Server → 所有已驗證 Client 廣播）
 
@@ -1165,18 +1184,20 @@ content_sha256 = hashlib.sha256(buf).hexdigest()  # 64-char lowercase hex
 ### 13.6 本機稽核紀錄（Audit Log）
 
 - 儲存位置：`pc-agent/audit/approvals.jsonl`（已加入 `.gitignore` 並納入 push 前安全 preflight 掃描，**嚴禁進入 git**）。
-- 寫入格式：每筆事件一行 UTF-8 JSON（append-only，涵蓋建立、受理拒絕請求 `deny_requested`、確認拒絕 `denied`、拒絕失敗 `deny_failed`、重複決定拒收、allow_disabled 拒收、invalid_hash 拒收、逾時失效、外部已處理與送回失敗），欄位包含：`timestamp`（ISO-8601 UTC）、`event`、`prev_status`、`status`、`approval_ref`、`source_approval_id`（選填，僅留存本機稽核不外送 WS）、`source`、`agent`、`dispatch_ref`、`kind`、`full_content`、`content_sha256`、`decision`、`outcome`、`reason`、`message`、`client_ip`、`error_summary`。
+- 寫入格式：每筆事件一行 UTF-8 JSON（append-only，涵蓋建立 `created`、排隊顯示啟動 `displayed_activated`、受理允許／拒絕請求 `allow_requested`／`deny_requested`、確認允許／拒絕 `allowed`／`denied`、執行失敗 `allow_failed`／`deny_failed`／`delivery_failed`、Allow 阻擋 `allow_blocked`、重複決定拒收 `already_resolved`、`invalid_hash` 拒收、逾時失效 `expired`、外部已處理 `already_resolved`），欄位包含：`timestamp`（ISO-8601 UTC）、`event`、`prev_status`、`status`、`approval_ref`、`source_approval_id`（選填，僅留存本機稽核不外送 WS）、`source`、`agent`、`dispatch_ref`、`kind`、`full_content`、`content_complete`、`content_sha256`、`decision`、`outcome`、`reason`、`message`、`client_ip`、`error_summary`。
 - **嚴禁記錄與外洩**：`server.token`、`approvals.relay_token` 或任何帳號憑證嚴禁寫入稽核檔、狀態檔、日誌或 stdout/stderr（寫入前皆經 redact 防護）；`source_approval_id` 僅允許存在於本機 `approvals.jsonl` 與本機 `relay_bridge_state.json`，嚴禁送往手機端 WebSocket。
 
 ### 13.7 手機端 UI 規範（vivo Y27 橫屏 800×450–1280×720）
 
 - **全螢幕批核覆蓋層**：不透明深色遮罩（**零 `BackdropFilter`、零新增依賴**），點擊背景不可誤關閉；收到新請求時暫停夜間調暗確保清晰可讀。
 - **頂部資訊列**：顯示 `agent`、`session_label`、倒數進度條（剩餘 <=10 秒轉警示色）與待處理佇列徽章（如 `1 / 2`）。
-- **中央完整內容區**：等寬字體搭配雙向 `SingleChildScrollView`，完整展示 `full_content`（不截斷、不造成 RenderFlex overflow）；若 `content_complete == false` 顯示醒目警語；若手機端 `content_sha256` 驗證失敗則立即鎖死按鈕並顯示完整性警告。
-- **底部操作列（階段 A Deny-Only）**：
-  - 清楚醒目的「拒絕（Deny）」按鈕（單擊送出，送出後顯示等待狀態直到收到 `approval_result`；5 秒逾時未回則提示「結果不明，請至電腦確認」）。
-  - 明確說明文字：「階段 A 僅支援通知與拒絕；如需允許請於電腦端操作」。
-  - 過期、斷線、雜湊失敗或已處理時立即鎖死灰顯，不可再次點擊。
+- **中央完整內容區**：等寬字體搭配雙向 `SingleChildScrollView`，完整展示 `full_content`（不截斷、不造成 RenderFlex overflow）；若 `content_complete == false` 顯示醒目警語；若手機端 `content_sha256` 驗證失敗則立即鎖死所有按鈕並顯示完整性警告。
+- **底部操作列（階段 B 方案 B2：受控條件式遠端 Allow 防誤觸）**：
+  - **拒絕（Deny）按鈕**：單擊送出（緊急煞車優先），送出後顯示等待狀態直到收到 `approval_result`（`deny_requested`）與 `approval_resolved`（`denied`）。
+  - **允許（Allow）按鈕（僅當 `"allow" in allowed_actions` 且 `content_complete == true` 且 `content_sha256` 驗簽通過）**：
+    - **捲到底解鎖**：若內容可捲動，必須先捲動到底部檢視完整內容才解鎖 Allow 按鈕；不可捲動之短內容則直接解鎖。
+    - **長按 1.5 秒確認**：必須持續長按 1.5 秒（附進度指示）才送出 `approval_decision(decision="allow")`，杜絕誤觸；送出後進入等待電腦端確認（`allow_requested`），收到 `approval_resolved(allowed)` 才顯示成功。
+  - **Allow 鎖死條件**：當 `allowed_actions == ["deny"]`、`content_complete == false`、`allow_enabled == false`、雜湊失敗、過期、斷線或已處理時，強制隱藏或鎖死 Allow 按鈕並明確提示「此請求不允許遠端放行，請於電腦端確認」。
 
 ### 13.8 階段 A 驗收標準（實作完成必檢清單）
 

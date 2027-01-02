@@ -70,7 +70,7 @@ void main() {
         'type': 'hello',
         'token': 'test-pairing-token',
         'app_version': '0.1.0',
-        'protocol_version': '0.8',
+        'protocol_version': '0.9',
       });
 
       channel.serverSend(<String, Object?>{
@@ -2548,6 +2548,241 @@ void main() {
       });
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 1500));
+      expect(controller.approvalQueue, isEmpty);
+    });
+
+    testWidgets(
+        'Phase B allowApproval enforces preconditions, enters allow_requested forwarding with 60s grace, handles allowed (1.5s) and delivery_failed (2.0s)',
+        (WidgetTester tester) async {
+      var reqCounter = 0;
+      var fakeNow = DateTime.utc(2026, 12, 31, 12, 0, 0);
+      final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+      late FakeWebSocketChannel channel;
+
+      Map<String, Object?> makeApproval(
+        String ref, {
+        String kind = 'command',
+        String title = 'Run echo ok',
+        String fullContent = 'echo ok',
+        bool contentComplete = true,
+        List<String> allowedActions = const <String>['allow', 'deny'],
+        Duration ttl = const Duration(seconds: 60),
+        String? overrideSha,
+      }) {
+        final sha = overrideSha ??
+            ApprovalHash.computeContentSha256(
+              source: 'orca_worker',
+              agent: 'antigravity',
+              sessionLabel: 'desk-console',
+              kind: kind,
+              title: title,
+              fullContent: fullContent,
+            );
+        return <String, Object?>{
+          'type': 'approval_request',
+          'approval_ref': ref,
+          'source': 'orca_worker',
+          'agent': 'antigravity',
+          'session_label': 'desk-console',
+          'kind': kind,
+          'title': title,
+          'full_content': fullContent,
+          'content_complete': contentComplete,
+          'content_sha256': sha,
+          'allowed_actions': allowedActions,
+          'created_at': fakeNow.toIso8601String(),
+          'expires_at': fakeNow.add(ttl).toIso8601String(),
+          'server_now': fakeNow.toIso8601String(),
+        };
+      }
+
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        requestIdGenerator: () => 'allow-req-${++reqCounter}',
+        now: () => fakeNow,
+        channelFactory: (Uri _) {
+          channel = FakeWebSocketChannel();
+          channel.fakeSink.onAdd = (Object? data) {
+            if (data is String) {
+              final decoded = jsonDecode(data);
+              if (decoded is Map<String, dynamic> &&
+                  decoded['type'] == 'ping') {
+                channel.serverSend(<String, Object?>{
+                  'type': 'pong',
+                  'timestamp': decoded['timestamp'],
+                });
+              }
+            }
+          };
+          return channel;
+        },
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize();
+      await tester.pump();
+      channel.serverSend(<String, Object?>{
+        'type': 'welcome',
+        'ok': true,
+        'server_version': '0.9.0',
+        'protocol_version': '0.9',
+        'buttons': sampleButtons,
+      });
+      await tester.pump();
+
+      // 1. Truncated file_edit even with server content_complete=true is rejected by client guard.
+      channel.serverSend(
+        makeApproval(
+          'ref-bad-diff',
+          kind: 'file_edit',
+          title: 'Truncated diff',
+          fullContent: '@@ -1,5 +1,5 @@\n-a\n+b\n',
+          contentComplete: true,
+        ),
+      );
+      await tester.pump();
+      expect(controller.approvalQueue.first.localCompletenessOk, isFalse);
+      expect(controller.approvalQueue.first.effectiveContentComplete, isFalse);
+      expect(controller.approvalQueue.first.canAllow, isFalse);
+      expect(controller.allowApproval('ref-bad-diff'), isFalse);
+      expect(controller.dismissApproval('ref-bad-diff'), isTrue);
+
+      // 2. Non-eligible kind ("other") is rejected by client guard.
+      channel.serverSend(
+        makeApproval(
+          'ref-other-kind',
+          kind: 'other',
+          title: 'Other prompt',
+          fullContent: 'Confirm?',
+        ),
+      );
+      await tester.pump();
+      expect(controller.approvalQueue.first.canAllow, isFalse);
+      expect(controller.allowApproval('ref-other-kind'), isFalse);
+      expect(controller.dismissApproval('ref-other-kind'), isTrue);
+
+      // 3. Deny-only server allowed_actions is rejected by client guard.
+      channel.serverSend(
+        makeApproval(
+          'ref-deny-only',
+          allowedActions: const <String>['deny'],
+        ),
+      );
+      await tester.pump();
+      expect(controller.approvalQueue.first.canAllow, isFalse);
+      expect(controller.allowApproval('ref-deny-only'), isFalse);
+      expect(controller.dismissApproval('ref-deny-only'), isTrue);
+
+      // 4. <= 3s near-expiry rejects allowApproval.
+      channel.serverSend(
+        makeApproval('ref-near-exp', ttl: const Duration(seconds: 3)),
+      );
+      await tester.pump();
+      expect(controller.allowApproval('ref-near-exp'), isFalse);
+      expect(controller.dismissApproval('ref-near-exp'), isTrue);
+
+      // 5. Valid small file_edit -> allow_requested (forwarding, 60s grace) -> allowed (1.5s auto-dismiss).
+      const validDiff = '@@ -1,2 +1,2 @@\n keep\n-old\n+new\n';
+      channel.serverSend(
+        makeApproval(
+          'ref-allow-ok',
+          kind: 'file_edit',
+          title: 'Small valid diff',
+          fullContent: validDiff,
+          ttl: const Duration(seconds: 20),
+        ),
+      );
+      channel.serverSend(makeApproval('ref-allow-fail'));
+      await tester.pump();
+
+      expect(controller.approvalQueue.first.canAllow, isTrue);
+      expect(controller.allowApproval('ref-allow-ok'), isTrue);
+      expect(
+        controller.approvalQueue.first.pendingDecision,
+        ApprovalDecisionMessage.decisionAllow,
+      );
+      expect(controller.approvalQueue.first.status, ApprovalItemStatus.sending);
+
+      final sentAllow = channel.sentJsonMessages
+          .where((Map<String, Object?> m) => m['type'] == 'approval_decision')
+          .last;
+      expect(sentAllow['decision'], 'allow');
+      expect(sentAllow['reason'], 'Allowed from desk-console');
+      expect(sentAllow['approval_ref'], 'ref-allow-ok');
+
+      // Receive Phase 1 allow_requested -> forwarding with 60s grace (never expires at old 20s TTL).
+      channel.serverSend(<String, Object?>{
+        'type': 'approval_result',
+        'request_id': 'allow-req-1',
+        'approval_ref': 'ref-allow-ok',
+        'ok': true,
+        'outcome': ApprovalOutcome.allowRequested,
+        'message': 'Forwarded allow',
+      });
+      await tester.pump();
+      expect(
+        controller.approvalQueue.first.status,
+        ApprovalItemStatus.forwarding,
+      );
+      expect(
+        controller.approvalQueue.first.statusMessage,
+        '已送出，等待電腦端執行允許…',
+      );
+
+      // Advance 25s past original 20s TTL: must stay forwarding, NOT expired.
+      fakeNow = fakeNow.add(const Duration(seconds: 25));
+      await tester.pump(const Duration(seconds: 25));
+      expect(
+        controller.approvalQueue.first.status,
+        ApprovalItemStatus.forwarding,
+      );
+      expect(controller.approvalQueue.first.isExpiredAt(fakeNow), isFalse);
+
+      // Receive final allowed -> green message & 1.5s auto-dismiss promoting ref-allow-fail.
+      channel.serverSend(<String, Object?>{
+        'type': 'approval_resolved',
+        'approval_ref': 'ref-allow-ok',
+        'outcome': ApprovalOutcome.allowed,
+        'resolved_at': fakeNow.toIso8601String(),
+        'message': 'Allowed on PC',
+      });
+      await tester.pump();
+      expect(controller.approvalQueue.first.status, ApprovalItemStatus.resolved);
+      expect(controller.approvalQueue.first.outcome, ApprovalOutcome.allowed);
+      expect(controller.approvalQueue.first.statusMessage, '已允許此請求');
+
+      await tester.pump(const Duration(milliseconds: 1499));
+      expect(controller.approvalQueue.first.approvalRef, 'ref-allow-ok');
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(controller.approvalQueue, hasLength(1));
+      expect(controller.approvalQueue.first.approvalRef, 'ref-allow-fail');
+
+      // 6. allow_requested -> delivery_failed shows allow failure message & auto-dismisses at 2.0s.
+      expect(controller.allowApproval('ref-allow-fail'), isTrue);
+      channel.serverSend(<String, Object?>{
+        'type': 'approval_result',
+        'request_id': 'allow-req-2',
+        'approval_ref': 'ref-allow-fail',
+        'ok': true,
+        'outcome': ApprovalOutcome.allowRequested,
+        'message': 'Forwarded allow',
+      });
+      await tester.pump();
+      channel.serverSend(<String, Object?>{
+        'type': 'approval_resolved',
+        'approval_ref': 'ref-allow-fail',
+        'outcome': ApprovalOutcome.deliveryFailed,
+        'resolved_at': fakeNow.toIso8601String(),
+        'message': 'allow_failed',
+      });
+      await tester.pump();
+      expect(
+        controller.approvalQueue.first.statusMessage,
+        '未能替你允許，請直接於電腦端處理',
+      );
+      await tester.pump(const Duration(milliseconds: 1999));
+      expect(controller.approvalQueue, hasLength(1));
+      await tester.pump(const Duration(milliseconds: 1));
       expect(controller.approvalQueue, isEmpty);
     });
   });

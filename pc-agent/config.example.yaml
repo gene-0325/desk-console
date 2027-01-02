@@ -30,3 +30,8 @@ buttons:
     action:
       type: folder
       target: "."
+
+approvals:
+  ttl_seconds: 60
+  auto_deny_on_timeout: false
+  allow_enabled: true

@@ -161,20 +161,15 @@ void main() {
         // ZERO BackdropFilter anywhere in the tree.
         expect(find.byType(BackdropFilter), findsNothing);
 
-        // ZERO Allow button anywhere in Stage A UI.
-        expect(find.textContaining('Allow'), findsNothing);
-        expect(find.widgetWithText(FilledButton, '允許'), findsNothing);
-        expect(find.widgetWithText(OutlinedButton, '允許'), findsNothing);
-        expect(
-          find.text('階段 A 僅支援通知與拒絕；如需允許請於電腦端操作'),
-          findsOneWidget,
-        );
+        // Long (>2000 chars) deny-only request keeps Allow button locked ('內容截斷已鎖定').
+        expect(find.byKey(const Key('approval_allow_button')), findsOneWidget);
+        expect(find.text('內容截斷已鎖定'), findsOneWidget);
         expect(find.byKey(const Key('approval_deny_button')), findsOneWidget);
 
-        // Metadata & full content rendered.
+        // Metadata & full content rendered (prominent COMMAND badge & enlarged title).
         expect(find.text('antigravity'), findsOneWidget);
         expect(find.text('desk-console'), findsOneWidget);
-        expect(find.text('command'), findsOneWidget);
+        expect(find.text('COMMAND'), findsOneWidget);
         expect(find.text('Execute long shell pipeline'), findsOneWidget);
         expect(find.text(longLines), findsOneWidget);
 
@@ -400,7 +395,7 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.text('內容不完整，請特別留意並以電腦端為準'),
+          find.text('內容不完整或已被截斷，已鎖定允許操作，請於電腦端確認'),
           findsOneWidget,
         );
 
@@ -1215,6 +1210,595 @@ void main() {
       } finally {
         await tester.pumpWidget(const SizedBox.shrink());
         controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'Phase B: scroll-to-bottom gate locks Allow on long content, unlocks at bottom, resets on next card, and auto-unlocks short content',
+        (WidgetTester tester) async {
+      _setLandscapeViewport(tester, size: const Size(1280, 720));
+
+      final fakeNow = DateTime.utc(2026, 12, 31, 12, 0, 0);
+      var reqSeq = 0;
+      late FakeWebSocketChannel channel;
+      final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        requestIdGenerator: () => 'scroll-req-${++reqSeq}',
+        now: () => fakeNow,
+        channelFactory: (Uri _) {
+          channel = FakeWebSocketChannel();
+          return channel;
+        },
+      );
+
+      final longCommand = List<String>.generate(
+        36,
+        (int i) => 'echo "step_${i.toString().padLeft(2, '0')}"',
+      ).join('\n');
+      const shortCommand = 'echo "short"';
+
+      try {
+        await tester.pumpWidget(
+          DeskConsoleApp(
+            controller: controller,
+            clockNow: () => fakeNow,
+            autoInitialize: false,
+          ),
+        );
+        await controller.initialize();
+        await tester.pump();
+        channel.serverSend(<String, Object?>{
+          'type': 'welcome',
+          'ok': true,
+          'server_version': '0.9.0',
+          'protocol_version': '0.9',
+          'buttons': const <Object?>[],
+        });
+        await tester.pump();
+
+        // Enqueue 1: long scrollable command, 2: another long command, 3: short command.
+        channel.serverSend(
+          _buildApprovalPayload(
+            approvalRef: 'ref-long-1',
+            title: 'Long Command 1',
+            fullContent: longCommand,
+            allowedActions: const <String>['allow', 'deny'],
+            serverNow: fakeNow,
+          ),
+        );
+        channel.serverSend(
+          _buildApprovalPayload(
+            approvalRef: 'ref-long-2',
+            title: 'Long Command 2',
+            fullContent: longCommand,
+            allowedActions: const <String>['allow', 'deny'],
+            serverNow: fakeNow,
+          ),
+        );
+        channel.serverSend(
+          _buildApprovalPayload(
+            approvalRef: 'ref-short-3',
+            title: 'Short Command 3',
+            fullContent: shortCommand,
+            allowedActions: const <String>['allow', 'deny'],
+            serverNow: fakeNow,
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Before scrolling to bottom: scroll hint visible, Allow locked.
+        expect(find.byKey(const Key('approval_scroll_hint')), findsOneWidget);
+        expect(find.text('請捲動內容至底端以解鎖允許'), findsOneWidget);
+        expect(find.text('請先捲到底'), findsOneWidget);
+
+        // Attempting 1.5s hold before scrolling MUST NOT send approval_decision.
+        final blockedGesture = await tester.startGesture(
+          tester.getCenter(find.byKey(const Key('approval_allow_button'))),
+        );
+        await tester.pump(const Duration(milliseconds: 1600));
+        await blockedGesture.up();
+        await tester.pump();
+        expect(
+          channel.sentJsonMessages
+              .where((Map<String, Object?> m) => m['type'] == 'approval_decision'),
+          isEmpty,
+        );
+
+        // Scroll to the very bottom -> unlocks Allow & hides scroll hint.
+        final vScroll = tester.widget<SingleChildScrollView>(
+          find.byKey(const Key('approval_content_vertical_scroll')),
+        );
+        vScroll.controller!.jumpTo(vScroll.controller!.position.maxScrollExtent);
+        await tester.pump();
+        expect(find.byKey(const Key('approval_scroll_hint')), findsNothing);
+        expect(find.text('長按 1.5 秒允許（Allow）'), findsOneWidget);
+
+        // Switch to card 2 (ref-long-2) -> scroll resets to 0 and re-locks Allow!
+        controller.dismissApproval('ref-long-1');
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('Long Command 2'), findsOneWidget);
+        expect(vScroll.controller!.offset, 0.0);
+        expect(find.byKey(const Key('approval_scroll_hint')), findsOneWidget);
+        expect(find.text('請先捲到底'), findsOneWidget);
+
+        // Switch to card 3 (short command) -> auto-unlocks without scrolling.
+        controller.dismissApproval('ref-long-2');
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('Short Command 3'), findsOneWidget);
+        expect(find.byKey(const Key('approval_scroll_hint')), findsNothing);
+        expect(find.text('長按 1.5 秒允許（Allow）'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'Phase B: hold < 1.5s cancels without sending; full 1.5s hold sends allow -> allow_requested -> allowed (green, 1.5s auto-dismiss)',
+        (WidgetTester tester) async {
+      _setLandscapeViewport(tester, size: const Size(1280, 720));
+
+      final fakeNow = DateTime.utc(2026, 12, 31, 12, 0, 0);
+      var reqSeq = 0;
+      late FakeWebSocketChannel channel;
+      final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        requestIdGenerator: () => 'hold-req-${++reqSeq}',
+        now: () => fakeNow,
+        channelFactory: (Uri _) {
+          channel = FakeWebSocketChannel();
+          return channel;
+        },
+      );
+
+      const smallDiff = '@@ -1,2 +1,2 @@\n keep\n-old\n+new\n';
+
+      try {
+        await tester.pumpWidget(
+          DeskConsoleApp(
+            controller: controller,
+            clockNow: () => fakeNow,
+            autoInitialize: false,
+          ),
+        );
+        await controller.initialize();
+        await tester.pump();
+        channel.serverSend(<String, Object?>{
+          'type': 'welcome',
+          'ok': true,
+          'server_version': '0.9.0',
+          'protocol_version': '0.9',
+          'buttons': const <Object?>[],
+        });
+        await tester.pump();
+
+        channel.serverSend(
+          _buildApprovalPayload(
+            approvalRef: 'ref-small-edit',
+            kind: 'file_edit',
+            title: 'Update config line',
+            fullContent: smallDiff,
+            allowedActions: const <String>['allow', 'deny'],
+            serverNow: fakeNow,
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.text('FILE EDIT'), findsOneWidget);
+        expect(find.text('長按 1.5 秒允許（Allow）'), findsOneWidget);
+
+        // 1. Hold for 1000ms (< 1500ms) then release -> MUST NOT send.
+        final shortHold = await tester.startGesture(
+          tester.getCenter(find.byKey(const Key('approval_allow_button'))),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 1000));
+        expect(
+          find.byKey(const Key('approval_allow_hold_progress')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('持續按住允許中'), findsOneWidget);
+        await shortHold.up();
+        await tester.pump();
+
+        expect(
+          find.byKey(const Key('approval_allow_hold_progress')),
+          findsNothing,
+        );
+        expect(
+          channel.sentJsonMessages
+              .where((Map<String, Object?> m) => m['type'] == 'approval_decision'),
+          isEmpty,
+        );
+
+        // 2. Hold for full 1500ms -> still unsent at 1499ms, sends allow at exact 1500ms.
+        final fullHold = await tester.startGesture(
+          tester.getCenter(find.byKey(const Key('approval_allow_button'))),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 1499));
+        expect(
+          channel.sentJsonMessages
+              .where((Map<String, Object?> m) => m['type'] == 'approval_decision'),
+          isEmpty,
+        );
+        await tester.pump(const Duration(milliseconds: 1));
+        await fullHold.up();
+        await tester.pump();
+
+        final decisions = channel.sentJsonMessages
+            .where((Map<String, Object?> m) => m['type'] == 'approval_decision')
+            .toList();
+        expect(decisions, hasLength(1));
+        expect(decisions.first['decision'], 'allow');
+        expect(decisions.first['approval_ref'], 'ref-small-edit');
+        expect(decisions.first['reason'], 'Allowed from desk-console');
+
+        // 3. allow_requested -> forwarding state.
+        channel.serverSend(<String, Object?>{
+          'type': 'approval_result',
+          'request_id': 'hold-req-1',
+          'approval_ref': 'ref-small-edit',
+          'ok': true,
+          'outcome': ApprovalOutcome.allowRequested,
+          'message': 'Forwarded allow',
+        });
+        await tester.pump();
+        expect(find.text('已送出，等待電腦端執行允許…'), findsOneWidget);
+
+        // 4. allowed -> green success banner & auto-dismiss at 1.5s.
+        channel.serverSend(<String, Object?>{
+          'type': 'approval_resolved',
+          'approval_ref': 'ref-small-edit',
+          'outcome': ApprovalOutcome.allowed,
+          'resolved_at': fakeNow.toIso8601String(),
+          'message': 'Allowed on PC',
+        });
+        await tester.pump();
+        expect(find.text('已允許此請求'), findsWidgets);
+        final allowedIcon = tester.widget<Icon>(
+          find.descendant(
+            of: find.byKey(const Key('approval_status_banner')),
+            matching: find.byType(Icon),
+          ),
+        );
+        expect(allowedIcon.color, DarkGlassPalette.successGlow);
+
+        await tester.pump(const Duration(milliseconds: 1499));
+        expect(find.byKey(const Key('approval_overlay_root')), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 1));
+        await tester.pump();
+        expect(find.byKey(const Key('approval_overlay_root')), findsNothing);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'Phase B: truncated large diff with server content_complete=true is intercepted on mobile, locks Allow with warning banner, keeps Deny working',
+        (WidgetTester tester) async {
+      _setLandscapeViewport(tester, size: const Size(800, 450));
+
+      final fakeNow = DateTime.utc(2026, 12, 31, 12, 0, 0);
+      late FakeWebSocketChannel channel;
+      final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        now: () => fakeNow,
+        channelFactory: (Uri _) {
+          channel = FakeWebSocketChannel();
+          return channel;
+        },
+      );
+
+      final truncatedDiff = '@@ -1,40 +1,40 @@\n${'a' * 1990}\u2026';
+
+      try {
+        await tester.pumpWidget(
+          DeskConsoleApp(
+            controller: controller,
+            clockNow: () => fakeNow,
+            autoInitialize: false,
+          ),
+        );
+        await controller.initialize();
+        await tester.pump();
+        channel.serverSend(<String, Object?>{
+          'type': 'welcome',
+          'ok': true,
+          'server_version': '0.9.0',
+          'protocol_version': '0.9',
+          'buttons': const <Object?>[],
+        });
+        await tester.pump();
+
+        // Server erroneously marks content_complete=true and includes 'allow'.
+        channel.serverSend(
+          _buildApprovalPayload(
+            approvalRef: 'ref-trunc-diff',
+            kind: 'file_edit',
+            title: 'Truncated large diff',
+            fullContent: truncatedDiff,
+            contentComplete: true,
+            allowedActions: const <String>['allow', 'deny'],
+            serverNow: fakeNow,
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Mobile verifier intercepts -> red incomplete banner & locked Allow.
+        expect(
+          find.byKey(const Key('approval_incomplete_banner')),
+          findsOneWidget,
+        );
+        expect(
+          find.text('內容不完整或已被截斷，已鎖定允許操作，請於電腦端確認'),
+          findsOneWidget,
+        );
+        expect(find.text('內容截斷已鎖定'), findsOneWidget);
+
+        // Holding Allow button for 2s MUST NOT send anything.
+        final hold = await tester.startGesture(
+          tester.getCenter(find.byKey(const Key('approval_allow_button'))),
+        );
+        await tester.pump(const Duration(milliseconds: 2000));
+        await hold.up();
+        await tester.pump();
+        expect(
+          channel.sentJsonMessages
+              .where((Map<String, Object?> m) => m['type'] == 'approval_decision'),
+          isEmpty,
+        );
+
+        // Deny still works normally!
+        await tester.tap(find.byKey(const Key('approval_deny_button')));
+        await tester.pump();
+        final decisions = channel.sentJsonMessages
+            .where((Map<String, Object?> m) => m['type'] == 'approval_decision')
+            .toList();
+        expect(decisions, hasLength(1));
+        expect(decisions.first['decision'], 'deny');
+        expect(find.byType(BackdropFilter), findsNothing);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'Phase B: disconnect, <= 3s lock, and hashValid==false abort active 1.5s hold without sending',
+        (WidgetTester tester) async {
+      _setLandscapeViewport(tester, size: const Size(1280, 720));
+
+      var fakeNow = DateTime.utc(2026, 12, 31, 12, 0, 0);
+      late FakeWebSocketChannel channel;
+      final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+      final controller = DeskConsoleController(
+        settingsStorage: storage,
+        now: () => fakeNow,
+        channelFactory: (Uri _) {
+          channel = FakeWebSocketChannel();
+          return channel;
+        },
+      );
+
+      try {
+        await tester.pumpWidget(
+          DeskConsoleApp(
+            controller: controller,
+            clockNow: () => fakeNow,
+            autoInitialize: false,
+          ),
+        );
+        await controller.initialize();
+        await tester.pump();
+        channel.serverSend(<String, Object?>{
+          'type': 'welcome',
+          'ok': true,
+          'server_version': '0.9.0',
+          'protocol_version': '0.9',
+          'buttons': const <Object?>[],
+        });
+        await tester.pump();
+
+        // 1. Mid-hold <= 3s expiry aborts hold cleanly.
+        channel.serverSend(
+          _buildApprovalPayload(
+            approvalRef: 'ref-abort-3s',
+            fullContent: 'echo hi',
+            allowedActions: const <String>['allow', 'deny'],
+            ttl: const Duration(seconds: 4),
+            serverNow: fakeNow,
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        final hold1 = await tester.startGesture(
+          tester.getCenter(find.byKey(const Key('approval_allow_button'))),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        // Advance clock so remaining drops to 3s -> ticker fires & aborts hold.
+        fakeNow = fakeNow.add(const Duration(seconds: 1));
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump(const Duration(milliseconds: 500));
+        await hold1.up();
+        await tester.pump();
+        expect(find.text('餘 3 秒內已鎖定'), findsOneWidget);
+        expect(
+          channel.sentJsonMessages
+              .where((Map<String, Object?> m) => m['type'] == 'approval_decision'),
+          isEmpty,
+        );
+        controller.dismissApproval('ref-abort-3s');
+        await tester.pump();
+
+        // 2. Tampered hash locks Allow immediately.
+        channel.serverSend(
+          _buildApprovalPayload(
+            approvalRef: 'ref-abort-hash',
+            fullContent: 'echo hi',
+            overrideSha256: '0' * 64,
+            allowedActions: const <String>['allow', 'deny'],
+            serverNow: fakeNow,
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('雜湊失敗已鎖定'), findsOneWidget);
+        controller.dismissApproval('ref-abort-hash');
+        await tester.pump();
+
+        // 3. Mid-hold disconnect aborts hold cleanly.
+        channel.serverSend(
+          _buildApprovalPayload(
+            approvalRef: 'ref-abort-disc',
+            fullContent: 'echo hi',
+            allowedActions: const <String>['allow', 'deny'],
+            serverNow: fakeNow,
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        final hold2 = await tester.startGesture(
+          tester.getCenter(find.byKey(const Key('approval_allow_button'))),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 700));
+        await channel.serverClose(code: 1006, reason: 'Drop mid-hold');
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 1000));
+        await hold2.up();
+        await tester.pump();
+        expect(find.text('已斷線鎖定'), findsOneWidget);
+        expect(
+          channel.sentJsonMessages
+              .where((Map<String, Object?> m) => m['type'] == 'approval_decision'),
+          isEmpty,
+        );
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        controller.dispose();
+      }
+    });
+
+    testWidgets(
+        'Phase B: breathing border glow, enlarged title (20px), 15s/10s countdown color alerts, zero BackdropFilter & zero overflow at 800x450 and 1280x720',
+        (WidgetTester tester) async {
+      for (final size in const <Size>[Size(800, 450), Size(1280, 720)]) {
+        _setLandscapeViewport(tester, size: size);
+
+        var fakeNow = DateTime.utc(2026, 12, 31, 12, 0, 0);
+        late FakeWebSocketChannel channel;
+        final storage = InMemorySettingsStorage(initialConfig: sampleConfig);
+        final controller = DeskConsoleController(
+          settingsStorage: storage,
+          now: () => fakeNow,
+          channelFactory: (Uri _) {
+            channel = FakeWebSocketChannel();
+            return channel;
+          },
+        );
+
+        try {
+          await tester.pumpWidget(
+            DeskConsoleApp(
+              controller: controller,
+              clockNow: () => fakeNow,
+              autoInitialize: false,
+            ),
+          );
+          await controller.initialize();
+          await tester.pump();
+          channel.serverSend(<String, Object?>{
+            'type': 'welcome',
+            'ok': true,
+            'server_version': '0.9.0',
+            'protocol_version': '0.9',
+            'buttons': const <Object?>[],
+          });
+          await tester.pump();
+
+          channel.serverSend(
+            _buildApprovalPayload(
+              approvalRef: 'ref-visual',
+              title: 'Run long deployment command with prominent heading',
+              fullContent: 'echo "visual check"',
+              allowedActions: const <String>['allow', 'deny'],
+              ttl: const Duration(seconds: 60),
+              serverNow: fakeNow,
+            ),
+          );
+          await tester.pump();
+          await tester.pump();
+
+          // Enlarged title (fontSize == 20, bold).
+          final titleWidget = tester.widget<Text>(
+            find.byKey(const Key('approval_title_text')),
+          );
+          expect(titleWidget.style?.fontSize, 20);
+          expect(titleWidget.style?.fontWeight, FontWeight.w800);
+
+          // > 15s countdown color is cyan (#38BDF8).
+          final cdCyan = tester.widget<Text>(
+            find.byKey(const Key('approval_countdown_text')),
+          );
+          expect(cdCyan.style?.color, ApprovalOverlay.cyanAlertColor);
+
+          // Breathing border animation mutates BoxDecoration border width across frames.
+          final cardStart = tester.widget<Container>(
+            find.byKey(const Key('approval_overlay_card')),
+          );
+          final borderWidthStart =
+              ((cardStart.decoration! as BoxDecoration).border! as Border)
+                  .top
+                  .width;
+          await tester.pump(const Duration(milliseconds: 700));
+          final cardMid = tester.widget<Container>(
+            find.byKey(const Key('approval_overlay_card')),
+          );
+          final borderWidthMid =
+              ((cardMid.decoration! as BoxDecoration).border! as Border)
+                  .top
+                  .width;
+          expect(borderWidthMid, isNot(equals(borderWidthStart)));
+
+          // 11-15s remaining -> amber (#F59E0B).
+          fakeNow = fakeNow.add(const Duration(seconds: 46)); // 14s left
+          await tester.pump(const Duration(seconds: 1));
+          final cdAmber = tester.widget<Text>(
+            find.byKey(const Key('approval_countdown_text')),
+          );
+          expect(cdAmber.style?.color, ApprovalOverlay.amberAlertColor);
+
+          // <= 10s remaining -> red (#EF4444).
+          fakeNow = fakeNow.add(const Duration(seconds: 5)); // 9s left
+          await tester.pump(const Duration(seconds: 1));
+          final cdRed = tester.widget<Text>(
+            find.byKey(const Key('approval_countdown_text')),
+          );
+          expect(cdRed.style?.color, ApprovalOverlay.redAlertColor);
+          expect(cdRed.style?.fontWeight, FontWeight.w800);
+
+          expect(find.byType(BackdropFilter), findsNothing);
+          expect(tester.takeException(), isNull);
+        } finally {
+          await tester.pumpWidget(const SizedBox.shrink());
+          controller.dispose();
+        }
       }
     });
   });

@@ -24,6 +24,7 @@ from approvals import (
     ApprovalConflictError,
     ApprovalStore,
     DEFAULT_TTL_SECONDS,
+    evaluate_content_completeness,
 )
 
 logger = logging.getLogger("pc_agent.orca_watcher")
@@ -42,11 +43,17 @@ DEFAULT_WARN_THROTTLE_SECONDS = 60.0
 
 PC_RESOLVED_MESSAGE = "此請求已在電腦端處理"
 
-_FILE_EDIT_HINT_RE = re.compile(
-    r"(?:file_edit|edit_file|write_file|apply_patch|replace_file|multi_replace|"
-    r"modify\s+file|write\s+to\s+file|edit\s+file|patch|修改檔案|寫入檔案|編輯檔案)",
+_DIFF_MARKER_RE = re.compile(
+    r"(?m)^(?:@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@|--- |\+\+\+ |diff --git )"
+)
+_FILE_TITLE_PREFIX_RE = re.compile(
+    r"^(?:file\s+|edit_file\s+|write_file\s+|apply_patch\s+|replace_file(?:_content)?\s+)",
     re.IGNORECASE,
 )
+_STANDALONE_FILE_HEADER_RE = re.compile(
+    r"^(?:[A-Za-z]:\\[^\n\"'|;&<>]+|/(?:[^\s\"'|;&<>]+/)*[^\s\"'|;&<>]+|\.\.?[/\\][^\s\"'|;&<>]+)$"
+)
+_CLI_FLAG_RE = re.compile(r"\s-[A-Za-z-]")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"']+")
 _UNIX_HOME_PATH_RE = re.compile(r"/(?:Users|home)/[^\s\"']+")
@@ -64,17 +71,45 @@ def infer_agent_from_approval_id(approval_id: str) -> str:
     return "orca_worker"
 
 
-def infer_kind(*texts: str | None) -> str:
-    for text in texts:
-        if not isinstance(text, str):
-            continue
-        cleaned = text.strip().lower()
-        if cleaned in VALID_KINDS:
-            return cleaned
-    combined = "\n".join(t for t in texts if isinstance(t, str) and t.strip())
-    if _FILE_EDIT_HINT_RE.search(combined):
+def infer_approval_kind(
+    title: str | None,
+    detail: str | None = None,
+    *,
+    explicit_kind: str | None = None,
+    full_content: str | None = None,
+) -> str:
+    """Classify approval kind ('file_edit', 'command', or 'other') without substring false positives."""
+    if isinstance(explicit_kind, str) and explicit_kind.strip().lower() in VALID_KINDS:
+        return explicit_kind.strip().lower()
+
+    if isinstance(title, str) and _FILE_TITLE_PREFIX_RE.match(title.lstrip()):
         return "file_edit"
+
+    if isinstance(detail, str) and detail.strip():
+        if _DIFF_MARKER_RE.search(detail):
+            return "file_edit"
+        first_non_empty = next((ln.strip() for ln in detail.splitlines() if ln.strip()), "")
+        if (
+            first_non_empty
+            and _STANDALONE_FILE_HEADER_RE.match(first_non_empty)
+            and not _CLI_FLAG_RE.search(first_non_empty)
+        ):
+            return "file_edit"
+    elif isinstance(full_content, str) and full_content.strip():
+        if _DIFF_MARKER_RE.search(full_content):
+            return "file_edit"
+
     return "command"
+
+
+def infer_kind(title: str | None, detail: str | None = None, *extra: str | None) -> str:
+    """Backward-compatible alias delegating to infer_approval_kind."""
+    explicit = None
+    for candidate in (title, detail, *extra):
+        if isinstance(candidate, str) and candidate.strip().lower() in VALID_KINDS:
+            explicit = candidate.strip().lower()
+            break
+    return infer_approval_kind(title, detail, explicit_kind=explicit)
 
 
 def sanitize_session_label(raw: str | None, fallback: str = "orca-worker") -> str:
@@ -281,7 +316,9 @@ def build_approval_entry(
     latest_state = extract_approval_state(item, payload, approval)
 
     summary_title = str(summary.get("title") or "").strip()
-    summary_detail = str(summary.get("detail") or "")
+    raw_detail = summary.get("detail")
+    detail_opt: str | None = raw_detail if isinstance(raw_detail, str) else None
+    summary_detail = detail_opt or ""
     summary_reason = str(summary.get("reason") or "").strip()
     body = str(item.get("body") or "")
     subject = str(item.get("subject") or "").strip()
@@ -298,12 +335,6 @@ def build_approval_entry(
         content_parts.append(f"Reason: {summary_reason}")
     full_content = "\n".join(content_parts) if content_parts else title
 
-    raw_complete = approval.get("contentComplete")
-    if isinstance(raw_complete, bool):
-        content_complete = raw_complete
-    else:
-        content_complete = bool(summary_detail.strip())
-
     raw_agent = str(approval.get("agent") or item.get("agent") or "").strip()
     agent = raw_agent.lower() if raw_agent else infer_agent_from_approval_id(approval_id)
 
@@ -313,13 +344,20 @@ def build_approval_entry(
         fallback="orca-worker",
     )
 
-    kind = infer_kind(
-        approval.get("kind"),
-        summary.get("kind"),
-        summary_title,
-        summary_detail,
-        summary_reason,
+    explicit_kind = approval.get("kind") or summary.get("kind")
+    kind = infer_approval_kind(
+        summary_title or title,
+        detail_opt,
+        explicit_kind=explicit_kind if isinstance(explicit_kind, str) else None,
+        full_content=full_content,
     )
+
+    evaluated_complete, _ = evaluate_content_completeness(kind, title, detail_opt, full_content)
+    raw_complete = approval.get("contentComplete")
+    if raw_complete is False:
+        content_complete = False
+    else:
+        content_complete = evaluated_complete
 
     return {
         "approval_id": approval_id,
@@ -335,6 +373,7 @@ def build_approval_entry(
         "session_label": session_label,
         "kind": kind,
         "title": title,
+        "detail": detail_opt,
         "full_content": full_content,
         "content_complete": content_complete,
     }
@@ -595,6 +634,7 @@ class OrcaInboxWatcher:
                         source_approval_id=approval_id,
                         kind=entry["kind"],
                         title=entry["title"],
+                        detail=entry.get("detail"),
                         full_content=entry["full_content"],
                         content_complete=entry["content_complete"],
                         ttl_seconds=self.ttl_seconds,
@@ -614,9 +654,9 @@ class OrcaInboxWatcher:
                     continue
 
                 outcome_by = str(entry.get("outcome_by") or "").strip().lower()
-                # If mobile already requested deny and coordinator (not worker-chat) answered it,
-                # let coordinator's own POST /resolved(outcome="denied") finalize cleanly.
-                if record.status == "deny_requested" and outcome_by != "worker-chat":
+                # If mobile already requested deny or allow and coordinator (not worker-chat) answered it,
+                # let coordinator's own POST /resolved(outcome="denied"|"allowed") finalize cleanly.
+                if record.status in {"deny_requested", "allow_requested"} and outcome_by != "worker-chat":
                     continue
 
                 try:

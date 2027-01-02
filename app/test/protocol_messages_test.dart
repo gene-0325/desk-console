@@ -12,14 +12,14 @@ import 'package:desk_console/utils/format_utils.dart';
 
 void main() {
   group('ProtocolMessages encoding and decoding', () {
-    test('HelloMessage encodes expected v0.8 JSON fields', () {
+    test('HelloMessage encodes expected v0.9 JSON fields', () {
       const hello = HelloMessage(token: 'sample-test-token');
       final decoded = jsonDecode(hello.toJsonString()) as Map<String, dynamic>;
 
       expect(decoded['type'], 'hello');
       expect(decoded['token'], 'sample-test-token');
       expect(decoded['app_version'], '0.1.0');
-      expect(decoded['protocol_version'], '0.8');
+      expect(decoded['protocol_version'], '0.9');
     });
 
     test('WelcomeMessage parses buttons without theme (v0.2 backward-compat)',
@@ -1242,15 +1242,17 @@ void main() {
       expect((parsedUpper! as ApprovalRequestMessage).hashValid, isFalse);
     });
 
-    test('ApprovalDecisionMessage strictly serializes decision: deny only', () {
-      const decision = ApprovalDecisionMessage(
+    test(
+        'ApprovalDecisionMessage whitelists deny and allow only and rejects invalid values',
+        () {
+      final denyDecision = ApprovalDecisionMessage(
         requestId: 'req-deny-01',
         approvalRef: 'ref-001',
         contentSha256: crossLangDigest,
       );
-      final decoded =
-          jsonDecode(decision.toJsonString()) as Map<String, Object?>;
-      expect(decoded, <String, Object?>{
+      final decodedDeny =
+          jsonDecode(denyDecision.toJsonString()) as Map<String, Object?>;
+      expect(decodedDeny, <String, Object?>{
         'type': 'approval_decision',
         'request_id': 'req-deny-01',
         'approval_ref': 'ref-001',
@@ -1259,20 +1261,61 @@ void main() {
         'reason': 'Denied from desk-console',
       });
       expect(
-        ProtocolParser.parse(decision.toJsonString()),
-        equals(decision),
+        ProtocolParser.parse(denyDecision.toJsonString()),
+        equals(denyDecision),
       );
 
-      // Stage A parser must reject non-deny decision payloads.
-      final allowRaw = jsonEncode(<String, Object?>{
+      final allowDecision = ApprovalDecisionMessage(
+        requestId: 'req-allow-01',
+        approvalRef: 'ref-001',
+        contentSha256: crossLangDigest,
+        decision: ApprovalDecisionMessage.decisionAllow,
+      );
+      final decodedAllow =
+          jsonDecode(allowDecision.toJsonString()) as Map<String, Object?>;
+      expect(decodedAllow, <String, Object?>{
         'type': 'approval_decision',
         'request_id': 'req-allow-01',
         'approval_ref': 'ref-001',
         'decision': 'allow',
         'content_sha256': crossLangDigest,
+        'reason': 'Allowed from desk-console',
+      });
+      expect(
+        ProtocolParser.parse(allowDecision.toJsonString()),
+        equals(allowDecision),
+      );
+
+      // Invalid decision values MUST throw ArgumentError.
+      expect(
+        () => ApprovalDecisionMessage(
+          requestId: 'req-bad-01',
+          approvalRef: 'ref-001',
+          contentSha256: crossLangDigest,
+          decision: 'approve',
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => ApprovalDecisionMessage(
+          requestId: 'req-bad-02',
+          approvalRef: 'ref-001',
+          contentSha256: crossLangDigest,
+          decision: '',
+        ),
+        throwsArgumentError,
+      );
+
+      // Parser rejects non-whitelisted decision payloads.
+      final invalidRaw = jsonEncode(<String, Object?>{
+        'type': 'approval_decision',
+        'request_id': 'req-bad-03',
+        'approval_ref': 'ref-001',
+        'decision': 'approve',
+        'content_sha256': crossLangDigest,
         'reason': 'nope',
       });
-      expect(ProtocolParser.parse(allowRaw), isNull);
+      expect(ProtocolParser.parse(invalidRaw), isNull);
     });
 
     test('parses approval_result and approval_resolved messages accurately', () {
@@ -1318,14 +1361,24 @@ void main() {
     });
 
     test(
-        'ApprovalOutcome helpers classify deny_requested, terminal, and failure outcomes fail-closed',
+        'ApprovalOutcome helpers classify deny_requested, allow_requested, allowed, terminal, and failure outcomes fail-closed',
         () {
       expect(ApprovalOutcome.denyRequested, 'deny_requested');
+      expect(ApprovalOutcome.allowRequested, 'allow_requested');
+      expect(ApprovalOutcome.allowed, 'allowed');
 
-      // isTerminalOutcome: only deny_requested is non-terminal; all known & unknown are terminal.
+      // isTerminalOutcome: only deny_requested and allow_requested are non-terminal.
       expect(
         ApprovalOutcome.isTerminalOutcome(ApprovalOutcome.denyRequested),
         isFalse,
+      );
+      expect(
+        ApprovalOutcome.isTerminalOutcome(ApprovalOutcome.allowRequested),
+        isFalse,
+      );
+      expect(
+        ApprovalOutcome.isTerminalOutcome(ApprovalOutcome.allowed),
+        isTrue,
       );
       expect(
         ApprovalOutcome.isTerminalOutcome(ApprovalOutcome.denied),
@@ -1361,7 +1414,7 @@ void main() {
       );
       expect(ApprovalOutcome.isTerminalOutcome(''), isTrue);
 
-      // isFailureOutcome: failures & unknown -> true; denied/expired/already_resolved/deny_requested -> false.
+      // isFailureOutcome: failures & unknown -> true; allowed/denied/expired/already_resolved/deny_requested/allow_requested -> false.
       expect(
         ApprovalOutcome.isFailureOutcome(ApprovalOutcome.deliveryFailed),
         isTrue,
@@ -1385,6 +1438,10 @@ void main() {
       expect(ApprovalOutcome.isFailureOutcome(''), isTrue);
 
       expect(
+        ApprovalOutcome.isFailureOutcome(ApprovalOutcome.allowed),
+        isFalse,
+      );
+      expect(
         ApprovalOutcome.isFailureOutcome(ApprovalOutcome.denied),
         isFalse,
       );
@@ -1400,6 +1457,80 @@ void main() {
         ApprovalOutcome.isFailureOutcome(ApprovalOutcome.denyRequested),
         isFalse,
       );
+      expect(
+        ApprovalOutcome.isFailureOutcome(ApprovalOutcome.allowRequested),
+        isFalse,
+      );
+    });
+
+    test(
+        'ApprovalRequestMessage enforces dual-end effectiveContentComplete and canAllow independently',
+        () {
+      const truncatedDiff = '@@ -1,5 +1,5 @@\n-only_one\n+only_one\n';
+      final truncatedSha = ApprovalHash.computeContentSha256(
+        source: 'orca_worker',
+        agent: 'antigravity',
+        sessionLabel: 'desk-console',
+        kind: 'file_edit',
+        title: 'Truncated diff with server content_complete=true',
+        fullContent: truncatedDiff,
+      );
+      final rawTruncated = jsonEncode(<String, Object?>{
+        'type': 'approval_request',
+        'approval_ref': 'ref-trunc',
+        'source': 'orca_worker',
+        'agent': 'antigravity',
+        'session_label': 'desk-console',
+        'kind': 'file_edit',
+        'title': 'Truncated diff with server content_complete=true',
+        'full_content': truncatedDiff,
+        'content_complete': true,
+        'content_sha256': truncatedSha,
+        'allowed_actions': <String>['allow', 'deny'],
+        'created_at': '2026-12-31T12:00:00Z',
+        'expires_at': '2026-12-31T12:01:00Z',
+        'server_now': '2026-12-31T12:00:00Z',
+      });
+      final parsedTrunc =
+          ProtocolParser.parse(rawTruncated)! as ApprovalRequestMessage;
+      expect(parsedTrunc.hashValid, isTrue);
+      expect(parsedTrunc.contentComplete, isTrue);
+      expect(parsedTrunc.localCompletenessOk, isFalse);
+      expect(parsedTrunc.effectiveContentComplete, isFalse);
+      expect(parsedTrunc.canAllow, isFalse);
+
+      // Valid small file_edit with allow+deny grants canAllow == true.
+      const validDiff = '@@ -1,2 +1,2 @@\n keep\n-old\n+new\n';
+      final validSha = ApprovalHash.computeContentSha256(
+        source: 'orca_worker',
+        agent: 'antigravity',
+        sessionLabel: 'desk-console',
+        kind: 'file_edit',
+        title: 'Small valid edit',
+        fullContent: validDiff,
+      );
+      final rawValid = jsonEncode(<String, Object?>{
+        'type': 'approval_request',
+        'approval_ref': 'ref-valid-edit',
+        'source': 'orca_worker',
+        'agent': 'antigravity',
+        'session_label': 'desk-console',
+        'kind': 'file_edit',
+        'title': 'Small valid edit',
+        'full_content': validDiff,
+        'content_complete': true,
+        'content_sha256': validSha,
+        'allowed_actions': <String>['allow', 'deny'],
+        'created_at': '2026-12-31T12:00:00Z',
+        'expires_at': '2026-12-31T12:01:00Z',
+        'server_now': '2026-12-31T12:00:00Z',
+      });
+      final parsedValid =
+          ProtocolParser.parse(rawValid)! as ApprovalRequestMessage;
+      expect(parsedValid.hashValid, isTrue);
+      expect(parsedValid.localCompletenessOk, isTrue);
+      expect(parsedValid.effectiveContentComplete, isTrue);
+      expect(parsedValid.canAllow, isTrue);
     });
 
     test(

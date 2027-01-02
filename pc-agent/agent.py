@@ -56,7 +56,7 @@ ADMIN_DIR = (BASE_DIR.parent / "admin").resolve()
 ICONS_DIR = BASE_DIR / "icons"
 CONFIG_PATH = BASE_DIR / "config.yaml"
 EXAMPLE_PATH = BASE_DIR / "config.example.yaml"
-PROTOCOL_VERSION = "0.8"
+PROTOCOL_VERSION = "0.9"
 SERVER_VERSION = "0.2.0"
 
 DEFAULT_THEME: dict[str, str] = {
@@ -222,10 +222,14 @@ def _normalize_approvals_config(
     raw_auto_deny = base.get("auto_deny_on_timeout", False)
     auto_deny = bool(raw_auto_deny) if isinstance(raw_auto_deny, bool) else False
 
+    raw_allow_enabled = base.get("allow_enabled", True)
+    allow_enabled = bool(raw_allow_enabled) if isinstance(raw_allow_enabled, bool) else True
+
     normalized = dict(base)
     normalized["relay_token"] = relay_token
     normalized["ttl_seconds"] = ttl_seconds
     normalized["auto_deny_on_timeout"] = auto_deny
+    normalized["allow_enabled"] = allow_enabled
     return normalized, generated
 
 
@@ -778,6 +782,7 @@ def create_app(
             audit_log_path=resolved_audit_log_path,
             default_ttl_seconds=approvals_cfg["ttl_seconds"],
             auto_deny_on_timeout=approvals_cfg["auto_deny_on_timeout"],
+            allow_enabled=approvals_cfg["allow_enabled"],
             redacted_secrets=_current_secrets,
         )
     )
@@ -1165,6 +1170,7 @@ def create_app(
                 title=payload.get("title"),
                 full_content=payload.get("full_content"),
                 content_complete=payload.get("content_complete"),
+                detail=payload.get("detail"),
                 dispatch_ref=payload.get("dispatch_ref"),
                 source_approval_id=payload.get("source_approval_id"),
                 ttl_seconds=payload.get("ttl_seconds"),
@@ -1183,6 +1189,8 @@ def create_app(
             "ok": True,
             "approval_ref": record.approval_ref,
             "content_sha256": record.content_sha256,
+            "content_complete": record.content_complete,
+            "allowed_actions": list(record.allowed_actions),
             "created_at": record.created_at,
             "expires_at": record.expires_at,
             "notified_clients": notified,

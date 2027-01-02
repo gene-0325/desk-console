@@ -1,4 +1,5 @@
-"""Phase A (Deny-Only) AI approval relay store, canonical SHA-256, and append-only audit logger."""
+"""Phase B (Plan B2: Controlled Conditional Remote Allow) AI approval relay store,
+fail-closed completeness evaluator, canonical SHA-256, and append-only audit logger."""
 
 from __future__ import annotations
 
@@ -21,27 +22,39 @@ MAX_TTL_SECONDS = 120
 QUEUE_WAIT_TTL_MULTIPLIER = 3
 DENY_EXECUTION_GRACE_SECONDS = 60
 MAX_WAIT_TIMEOUT_SECONDS = 60.0
+CONTENT_LENGTH_CAP = 2000
 
 VALID_APPROVAL_KINDS = frozenset({"command", "file_edit", "other"})
-ACTIVE_STATUSES = frozenset({"pending", "deny_requested"})
-VALID_RESOLVED_OUTCOMES = frozenset({"denied", "already_resolved", "delivery_failed", "expired"})
+ALLOW_ELIGIBLE_KINDS = frozenset({"command", "file_edit"})
+ACTIVE_STATUSES = frozenset({"pending", "deny_requested", "allow_requested"})
+VALID_RESOLVED_OUTCOMES = frozenset(
+    {"allowed", "denied", "already_resolved", "delivery_failed", "expired"}
+)
 ALLOWED_ACTIONS_PHASE_A = ("deny",)
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+ALLOWED_ACTIONS_DENY_ONLY = ("deny",)
+ALLOWED_ACTIONS_ALLOW_DENY = ("allow", "deny")
 
-ALLOW_DISABLED_MESSAGE = "Allow is disabled in Phase A; approve on PC"
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+UNIFIED_DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+ALLOW_DISABLED_MESSAGE = "Allow is disabled; approve on PC"
+ALLOW_BLOCKED_MESSAGE = "內容不完整或類型不允許，禁止遠端允許，請於電腦端處理"
 EXPIRED_MESSAGE = "Approval request expired; handle on PC"
 ALREADY_RESOLVED_MESSAGE = "Approval request already resolved"
 INVALID_HASH_MESSAGE = "content_sha256 verification failed"
 UNKNOWN_REF_MESSAGE = "Unknown approval_ref"
 DENIED_MESSAGE = "Approval request denied"
+ALLOWED_MESSAGE = "Approval request allowed"
 DENY_REQUESTED_MESSAGE = "拒絕請求已送交電腦端執行，等待電腦端確認"
 DENY_TIMEOUT_MESSAGE = "電腦端未於時限內完成拒絕，請直接於電腦端處理"
+ALLOW_REQUESTED_MESSAGE = "允許請求已送交電腦端執行，等待電腦端確認"
+ALLOW_TIMEOUT_MESSAGE = "電腦端未於時限內完成允許，請直接於電腦端處理"
 
 DEFAULT_AUDIT_LOG_PATH = Path(__file__).resolve().parent / "audit" / "approvals.jsonl"
 
 
 class ApprovalConflictError(Exception):
-    """Raised when attempting to resolve an approval that is already in a different terminal state."""
+    """Raised when attempting an invalid or conflicting terminal approval transition."""
 
 
 def format_utc_iso(epoch_seconds: float) -> str:
@@ -57,7 +70,7 @@ def compute_content_sha256(
     title: str,
     full_content: str,
 ) -> str:
-    """Compute Protocol v0.8 Section 13.3 canonical length-prefixed UTF-8 SHA-256 digest."""
+    """Compute Protocol v0.8/v0.9 Section 13.3 canonical length-prefixed UTF-8 SHA-256 digest."""
     fields = (source, agent, session_label, kind, title, full_content)
     buf = bytearray()
     for idx, value in enumerate(fields):
@@ -68,6 +81,90 @@ def compute_content_sha256(
         buf.extend(raw)
         buf.extend(b"\n")
     return hashlib.sha256(buf).hexdigest()
+
+
+def evaluate_content_completeness(
+    kind: str,
+    title: str,
+    detail: str | None,
+    full_content: str,
+) -> tuple[bool, str | None]:
+    """Fail-closed completeness check shared by orca_watcher, relay_bridge, and ApprovalStore.
+
+    Returns (is_complete, failure_reason_or_none).
+    """
+    if (
+        not isinstance(title, str)
+        or not title.strip()
+        or not isinstance(full_content, str)
+        or not full_content.strip()
+    ):
+        return False, "empty_content"
+
+    detail_str = detail if isinstance(detail, str) else None
+
+    if (
+        title.rstrip().endswith("\u2026")
+        or (detail_str is not None and detail_str.rstrip().endswith("\u2026"))
+        or full_content.rstrip().endswith("\u2026")
+    ):
+        return False, "ellipsis_truncated"
+
+    if len(title) >= CONTENT_LENGTH_CAP:
+        return False, "length_cap_reached"
+    if detail_str is not None:
+        if len(detail_str) >= CONTENT_LENGTH_CAP:
+            return False, "length_cap_reached"
+    elif len(full_content) >= CONTENT_LENGTH_CAP:
+        return False, "length_cap_reached"
+
+    clean_kind = kind.strip() if isinstance(kind, str) else ""
+    if clean_kind == "file_edit":
+        diff_text = detail_str if (detail_str is not None and detail_str.strip()) else full_content
+        if not isinstance(diff_text, str) or not diff_text.strip():
+            return False, "missing_file_diff"
+
+        lines = diff_text.splitlines()
+        hunk_indices: list[tuple[int, int, int]] = []
+        for idx, line in enumerate(lines):
+            match = UNIFIED_DIFF_HUNK_RE.match(line)
+            if match:
+                old_count = int(match.group(2)) if match.group(2) is not None else 1
+                new_count = int(match.group(4)) if match.group(4) is not None else 1
+                hunk_indices.append((idx, old_count, new_count))
+
+        if not hunk_indices:
+            return False, "missing_diff_hunk"
+
+        for h_pos, (start_idx, old_count, new_count) in enumerate(hunk_indices):
+            end_idx = hunk_indices[h_pos + 1][0] if (h_pos + 1) < len(hunk_indices) else len(lines)
+            actual_old = 0
+            actual_new = 0
+            for line in lines[start_idx + 1 : end_idx]:
+                if (
+                    line.startswith("--- ")
+                    or line.startswith("+++ ")
+                    or line.startswith("diff --git ")
+                    or line.startswith("index ")
+                ):
+                    break
+                if line == r"\ No newline at end of file":
+                    continue
+                if line.startswith("-"):
+                    actual_old += 1
+                elif line.startswith("+"):
+                    actual_new += 1
+                elif line.startswith(" "):
+                    actual_old += 1
+                    actual_new += 1
+                else:
+                    # Any non-diff line (e.g., blank separator, next hunk file path header, trailing text,
+                    # or mid-hunk corruption) terminates the current hunk.
+                    break
+            if actual_old != old_count or actual_new != new_count:
+                return False, "diff_hunk_mismatch"
+
+    return True, None
 
 
 class ApprovalAuditLogger:
@@ -113,6 +210,7 @@ class ApprovalAuditLogger:
         prev_status: str | None = None,
         status: str | None = None,
         source_approval_id: str | None = None,
+        content_complete: bool | None = None,
         reason: str | None = None,
         message: str | None = None,
         timestamp: str | None = None,
@@ -129,6 +227,7 @@ class ApprovalAuditLogger:
             "dispatch_ref": dispatch_ref,
             "kind": kind,
             "full_content": self._sanitize_text(full_content) or "",
+            "content_complete": content_complete,
             "content_sha256": content_sha256,
             "decision": decision,
             "outcome": outcome,
@@ -164,6 +263,8 @@ class ApprovalRecord:
     expires_monotonic: float
     ttl_seconds: float = DEFAULT_TTL_SECONDS
     displayed_activated: bool = True
+    allowed_actions: tuple[str, ...] = ALLOWED_ACTIONS_DENY_ONLY
+    completeness_reason: str | None = None
     source_approval_id: str | None = None
     status: str = "pending"
     decision: str | None = None
@@ -188,7 +289,7 @@ class ApprovalRecord:
             "full_content": self.full_content,
             "content_complete": self.content_complete,
             "content_sha256": self.content_sha256,
-            "allowed_actions": list(ALLOWED_ACTIONS_PHASE_A),
+            "allowed_actions": list(self.allowed_actions),
             "created_at": self.created_at,
             "expires_at": self.expires_at,
             "server_now": server_now,
@@ -212,6 +313,8 @@ class ApprovalRecord:
             "outcome": self.outcome,
             "reason": self.reason,
             "message": self.message,
+            "content_complete": self.content_complete,
+            "allowed_actions": list(self.allowed_actions),
             "content_sha256": self.content_sha256,
             "created_at": self.created_at,
             "expires_at": self.expires_at,
@@ -244,7 +347,7 @@ class CreateApprovalResult:
 
 
 class ApprovalStore:
-    """In-memory Phase A (deny-only) two-phase approval state machine with monotonic TTL and audit log."""
+    """In-memory Phase B (Plan B2) two-phase approval state machine with monotonic TTL and audit log."""
 
     def __init__(
         self,
@@ -256,6 +359,7 @@ class ApprovalStore:
         max_ttl_seconds: float = MAX_TTL_SECONDS,
         deny_execution_grace_seconds: float = DENY_EXECUTION_GRACE_SECONDS,
         auto_deny_on_timeout: bool = False,
+        allow_enabled: bool = True,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         redacted_secrets: Callable[[], tuple[str, ...]] | None = None,
@@ -265,6 +369,7 @@ class ApprovalStore:
         self.default_ttl_seconds = float(default_ttl_seconds)
         self.deny_execution_grace_seconds = max(0.0, float(deny_execution_grace_seconds))
         self.auto_deny_on_timeout = bool(auto_deny_on_timeout)
+        self.allow_enabled = bool(allow_enabled)
         self._clock = clock
         self._wall_clock = wall_clock
         self.audit = audit_logger or ApprovalAuditLogger(
@@ -299,6 +404,13 @@ class ApprovalStore:
             record.message = EXPIRED_MESSAGE
             audit_event = "expired"
             error_summary = EXPIRED_MESSAGE
+        elif prev_status == "allow_requested":
+            record.status = "delivery_failed"
+            record.outcome = "delivery_failed"
+            record.resolved_at = resolved_at
+            record.message = ALLOW_TIMEOUT_MESSAGE
+            audit_event = "allow_failed"
+            error_summary = ALLOW_TIMEOUT_MESSAGE
         else:
             # deny_requested timed out without PC confirmation -> fail closed as delivery_failed
             record.status = "delivery_failed"
@@ -321,6 +433,7 @@ class ApprovalStore:
             dispatch_ref=record.dispatch_ref,
             kind=record.kind,
             full_content=record.full_content,
+            content_complete=record.content_complete,
             content_sha256=record.content_sha256,
             decision=record.decision,
             outcome=record.outcome,
@@ -353,6 +466,7 @@ class ApprovalStore:
         title: str,
         full_content: str,
         content_complete: bool,
+        detail: str | None = None,
         dispatch_ref: str | None = None,
         source_approval_id: str | None = None,
         ttl_seconds: float | None = None,
@@ -372,6 +486,8 @@ class ApprovalStore:
             raise ValueError("full_content must be a string")
         if not isinstance(content_complete, bool):
             raise ValueError("content_complete must be a boolean")
+        if detail is not None and not isinstance(detail, str):
+            raise ValueError("detail must be a string or null")
         if dispatch_ref is not None and not isinstance(dispatch_ref, str):
             raise ValueError("dispatch_ref must be a string or null")
         if source_approval_id is not None and not isinstance(source_approval_id, str):
@@ -402,6 +518,22 @@ class ApprovalStore:
             if isinstance(source_approval_id, str) and source_approval_id.strip()
             else None
         )
+
+        # Independent backend fail-closed re-evaluation: never blindly trust caller's content_complete=True
+        evaluated_complete, completeness_reason = evaluate_content_completeness(
+            clean_kind,
+            clean_title,
+            detail,
+            full_content,
+        )
+        effective_complete = bool(content_complete) and evaluated_complete
+        if not content_complete and completeness_reason is None:
+            completeness_reason = "caller_marked_incomplete"
+
+        if self.allow_enabled and clean_kind in ALLOW_ELIGIBLE_KINDS and effective_complete:
+            allowed_actions = ALLOWED_ACTIONS_ALLOW_DENY
+        else:
+            allowed_actions = ALLOWED_ACTIONS_DENY_ONLY
 
         digest = compute_content_sha256(
             clean_source,
@@ -452,7 +584,7 @@ class ApprovalStore:
                 kind=clean_kind,
                 title=clean_title,
                 full_content=full_content,
-                content_complete=content_complete,
+                content_complete=effective_complete,
                 content_sha256=digest,
                 created_at=created_at,
                 expires_at=expires_at,
@@ -460,6 +592,8 @@ class ApprovalStore:
                 expires_monotonic=now_mono + initial_ttl,
                 ttl_seconds=resolved_ttl,
                 displayed_activated=displayed_activated,
+                allowed_actions=allowed_actions,
+                completeness_reason=completeness_reason,
             )
             self._records[approval_ref] = record
             if clean_source_approval_id is not None:
@@ -476,10 +610,11 @@ class ApprovalStore:
                 dispatch_ref=clean_dispatch_ref,
                 kind=clean_kind,
                 full_content=full_content,
+                content_complete=effective_complete,
                 content_sha256=digest,
                 decision=None,
                 outcome="pending",
-                reason=None,
+                reason=completeness_reason,
                 message=None,
                 client_ip=None,
                 error_summary=None,
@@ -502,6 +637,7 @@ class ApprovalStore:
         title: str,
         full_content: str,
         content_complete: bool,
+        detail: str | None = None,
         dispatch_ref: str | None = None,
         source_approval_id: str | None = None,
         ttl_seconds: float | None = None,
@@ -515,6 +651,7 @@ class ApprovalStore:
             title=title,
             full_content=full_content,
             content_complete=content_complete,
+            detail=detail,
             dispatch_ref=dispatch_ref,
             source_approval_id=source_approval_id,
             ttl_seconds=ttl_seconds,
@@ -529,7 +666,7 @@ class ApprovalStore:
     def get_pending_for_client(
         self,
     ) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
-        """Return (active pending/deny_requested refs, pending approval_request payloads, expired broadcasts)."""
+        """Return (active pending/deny_requested/allow_requested refs, pending payloads, expired broadcasts)."""
         active_refs: list[str] = []
         pending_payloads: list[dict[str, Any]] = []
         expired_broadcasts: list[dict[str, Any]] = []
@@ -585,6 +722,7 @@ class ApprovalStore:
                 dispatch_ref=record.dispatch_ref,
                 kind=record.kind,
                 full_content=record.full_content,
+                content_complete=record.content_complete,
                 content_sha256=record.content_sha256,
                 decision=None,
                 outcome="pending",
@@ -597,7 +735,7 @@ class ApprovalStore:
             return record
 
     def expire_due(self) -> list[dict[str, Any]]:
-        """Expire all overdue pending/deny_requested items, log audit entries, wake waiters, return broadcasts."""
+        """Expire all overdue active items, log audit entries, wake waiters, return broadcasts."""
         expired_broadcasts: list[dict[str, Any]] = []
         with self._lock:
             now_mono = self._clock()
@@ -622,7 +760,7 @@ class ApprovalStore:
         *,
         timeout: float = 25.0,
     ) -> tuple[ApprovalRecord | None, dict[str, Any] | None]:
-        """Long-poll until request leaves pending state (deny_requested or terminal), expires, or times out."""
+        """Long-poll until request leaves pending state (deny_requested/allow_requested/terminal), expires, or times out."""
         capped_timeout = min(max(0.0, float(timeout)), MAX_WAIT_TIMEOUT_SECONDS)
         loop = asyncio.get_running_loop()
         event = asyncio.Event()
@@ -669,7 +807,7 @@ class ApprovalStore:
         client_ip: str | None = None,
         reason: str | None = None,
     ) -> DecisionOutcome:
-        """Process a WebSocket approval_decision enforcing Phase A deny-only and two-phase deny_requested."""
+        """Process a WebSocket approval_decision enforcing Plan B2 conditional allow and two-phase states."""
         ref_str = approval_ref.strip() if isinstance(approval_ref, str) else ""
         decision_norm = decision.strip().lower() if isinstance(decision, str) else ""
         provided_sha = content_sha256 if isinstance(content_sha256, str) else ""
@@ -678,11 +816,9 @@ class ApprovalStore:
         with self._lock:
             record = self._records.get(ref_str) if ref_str else None
 
-            # Phase A hard rule: any decision other than "deny" (including "allow") is ALWAYS rejected
-            # and NEVER alters request state.
-            if decision_norm != "deny":
+            if decision_norm not in {"deny", "allow"}:
                 self.audit.write(
-                    event="allow_disabled",
+                    event="allow_blocked",
                     prev_status=record.status if record else None,
                     status=record.status if record else None,
                     approval_ref=ref_str,
@@ -692,8 +828,36 @@ class ApprovalStore:
                     dispatch_ref=record.dispatch_ref if record else None,
                     kind=record.kind if record else "",
                     full_content=record.full_content if record else "",
+                    content_complete=record.content_complete if record else None,
                     content_sha256=record.content_sha256 if record else provided_sha,
                     decision=decision_norm or "invalid",
+                    outcome="allow_disabled",
+                    reason=clean_reason,
+                    message=ALLOW_DISABLED_MESSAGE,
+                    client_ip=client_ip,
+                    error_summary=ALLOW_DISABLED_MESSAGE,
+                )
+                return DecisionOutcome(
+                    ok=False,
+                    outcome="allow_disabled",
+                    message=ALLOW_DISABLED_MESSAGE,
+                )
+
+            if decision_norm == "allow" and not self.allow_enabled:
+                self.audit.write(
+                    event="allow_blocked",
+                    prev_status=record.status if record else None,
+                    status=record.status if record else None,
+                    approval_ref=ref_str,
+                    source_approval_id=record.source_approval_id if record else None,
+                    source=record.source if record else "",
+                    agent=record.agent if record else "",
+                    dispatch_ref=record.dispatch_ref if record else None,
+                    kind=record.kind if record else "",
+                    full_content=record.full_content if record else "",
+                    content_complete=record.content_complete if record else None,
+                    content_sha256=record.content_sha256 if record else provided_sha,
+                    decision="allow",
                     outcome="allow_disabled",
                     reason=clean_reason,
                     message=ALLOW_DISABLED_MESSAGE,
@@ -718,8 +882,9 @@ class ApprovalStore:
                     dispatch_ref=None,
                     kind="",
                     full_content="",
+                    content_complete=None,
                     content_sha256=provided_sha,
-                    decision="deny",
+                    decision=decision_norm,
                     outcome="unknown_ref",
                     reason=clean_reason,
                     message=UNKNOWN_REF_MESSAGE,
@@ -747,8 +912,9 @@ class ApprovalStore:
                     dispatch_ref=record.dispatch_ref,
                     kind=record.kind,
                     full_content=record.full_content,
+                    content_complete=record.content_complete,
                     content_sha256=record.content_sha256,
-                    decision="deny",
+                    decision=decision_norm,
                     outcome="expired",
                     reason=clean_reason,
                     message=EXPIRED_MESSAGE,
@@ -774,8 +940,9 @@ class ApprovalStore:
                     dispatch_ref=record.dispatch_ref,
                     kind=record.kind,
                     full_content=record.full_content,
+                    content_complete=record.content_complete,
                     content_sha256=record.content_sha256,
-                    decision="deny",
+                    decision=decision_norm,
                     outcome="already_resolved",
                     reason=clean_reason,
                     message=ALREADY_RESOLVED_MESSAGE,
@@ -787,6 +954,37 @@ class ApprovalStore:
                     outcome="already_resolved",
                     message=ALREADY_RESOLVED_MESSAGE,
                     broadcast_resolved=expired_broadcast,
+                )
+
+            if decision_norm == "allow" and (
+                "allow" not in record.allowed_actions
+                or not record.content_complete
+                or record.kind not in ALLOW_ELIGIBLE_KINDS
+            ):
+                self.audit.write(
+                    event="allow_blocked",
+                    prev_status=record.status,
+                    status=record.status,
+                    approval_ref=record.approval_ref,
+                    source_approval_id=record.source_approval_id,
+                    source=record.source,
+                    agent=record.agent,
+                    dispatch_ref=record.dispatch_ref,
+                    kind=record.kind,
+                    full_content=record.full_content,
+                    content_complete=record.content_complete,
+                    content_sha256=record.content_sha256,
+                    decision="allow",
+                    outcome="allow_disabled",
+                    reason=clean_reason or record.completeness_reason,
+                    message=ALLOW_BLOCKED_MESSAGE,
+                    client_ip=client_ip,
+                    error_summary=ALLOW_BLOCKED_MESSAGE,
+                )
+                return DecisionOutcome(
+                    ok=False,
+                    outcome="allow_disabled",
+                    message=ALLOW_BLOCKED_MESSAGE,
                 )
 
             if not (
@@ -805,8 +1003,9 @@ class ApprovalStore:
                     dispatch_ref=record.dispatch_ref,
                     kind=record.kind,
                     full_content=record.full_content,
+                    content_complete=record.content_complete,
                     content_sha256=record.content_sha256,
-                    decision="deny",
+                    decision=decision_norm,
                     outcome="invalid_hash",
                     reason=clean_reason,
                     message=INVALID_HASH_MESSAGE,
@@ -819,7 +1018,7 @@ class ApprovalStore:
                     message=INVALID_HASH_MESSAGE,
                 )
 
-            # Two-phase deny: enter intermediate deny_requested state (do NOT claim denied yet)
+            # Two-phase honest execution: enter intermediate allow_requested or deny_requested
             prev_status = record.status
             now_mono = self._clock()
             now_wall = self._wall_clock()
@@ -828,18 +1027,26 @@ class ApprovalStore:
             if grace_mono > record.expires_monotonic:
                 record.expires_monotonic = grace_mono
                 record.expires_at = format_utc_iso(now_wall + self.deny_execution_grace_seconds)
-            record.status = "deny_requested"
-            record.decision = "deny"
-            record.outcome = "deny_requested"
+
+            if decision_norm == "allow":
+                next_state = "allow_requested"
+                result_message = ALLOW_REQUESTED_MESSAGE
+            else:
+                next_state = "deny_requested"
+                result_message = DENY_REQUESTED_MESSAGE
+
+            record.status = next_state
+            record.decision = decision_norm
+            record.outcome = next_state
             record.resolved_at = None
             record.reason = clean_reason
-            record.message = DENY_REQUESTED_MESSAGE
+            record.message = result_message
             record.notify_waiters()
 
             self.audit.write(
-                event="deny_requested",
+                event=next_state,
                 prev_status=prev_status,
-                status="deny_requested",
+                status=next_state,
                 approval_ref=record.approval_ref,
                 source_approval_id=record.source_approval_id,
                 source=record.source,
@@ -847,19 +1054,20 @@ class ApprovalStore:
                 dispatch_ref=record.dispatch_ref,
                 kind=record.kind,
                 full_content=record.full_content,
+                content_complete=record.content_complete,
                 content_sha256=record.content_sha256,
-                decision="deny",
-                outcome="deny_requested",
+                decision=decision_norm,
+                outcome=next_state,
                 reason=clean_reason,
-                message=DENY_REQUESTED_MESSAGE,
+                message=result_message,
                 client_ip=client_ip,
                 error_summary=None,
                 timestamp=requested_at,
             )
             return DecisionOutcome(
                 ok=True,
-                outcome="deny_requested",
-                message=DENY_REQUESTED_MESSAGE,
+                outcome=next_state,
+                message=result_message,
                 broadcast_resolved=None,
             )
 
@@ -872,18 +1080,20 @@ class ApprovalStore:
     ) -> tuple[ApprovalRecord | None, dict[str, Any] | None, bool]:
         """Record coordinator-reported terminal outcome with CAS state guard.
 
+        Security invariant: outcome == 'allowed' is ONLY permitted from 'allow_requested'.
         Returns (record, optional_ws_resolved_broadcast, idempotent).
-        Raises ApprovalConflictError when already in a different terminal state.
+        Raises ApprovalConflictError when already in a different terminal state or invalid transition.
         """
         if not isinstance(outcome, str) or outcome.strip() not in VALID_RESOLVED_OUTCOMES:
             raise ValueError(
-                "outcome must be one of: denied, already_resolved, delivery_failed, expired"
+                "outcome must be one of: allowed, denied, already_resolved, delivery_failed, expired"
             )
         clean_outcome = outcome.strip()
         if message is not None and not isinstance(message, str):
             raise ValueError("message must be a string or null")
 
         default_messages = {
+            "allowed": ALLOWED_MESSAGE,
             "denied": DENIED_MESSAGE,
             "already_resolved": "Approval request already resolved on PC",
             "delivery_failed": "Failed to deliver decision; handle on PC",
@@ -908,18 +1118,52 @@ class ApprovalStore:
                     f"cannot transition to '{clean_outcome}'"
                 )
 
+            if clean_outcome == "allowed" and record.status != "allow_requested":
+                self.audit.write(
+                    event="allow_blocked",
+                    prev_status=record.status,
+                    status=record.status,
+                    approval_ref=record.approval_ref,
+                    source_approval_id=record.source_approval_id,
+                    source=record.source,
+                    agent=record.agent,
+                    dispatch_ref=record.dispatch_ref,
+                    kind=record.kind,
+                    full_content=record.full_content,
+                    content_complete=record.content_complete,
+                    content_sha256=record.content_sha256,
+                    decision=record.decision,
+                    outcome="conflict",
+                    reason=record.reason,
+                    message="Rejected /resolved(allowed) without prior allow_requested state",
+                    client_ip=None,
+                    error_summary=(
+                        f"Outcome 'allowed' requires 'allow_requested' state; current status is '{record.status}'"
+                    ),
+                )
+                raise ApprovalConflictError(
+                    f"Outcome 'allowed' is only allowed from 'allow_requested'; current status is '{record.status}'"
+                )
+
             prev_status = record.status
             resolved_at = format_utc_iso(self._wall_clock())
             record.status = clean_outcome
             record.outcome = clean_outcome
             if clean_outcome == "denied" and record.decision is None:
                 record.decision = "deny"
+            elif clean_outcome == "allowed" and record.decision is None:
+                record.decision = "allow"
             record.resolved_at = resolved_at
             record.message = clean_message
             record.notify_waiters()
 
             if clean_outcome == "delivery_failed":
-                audit_event = "deny_failed" if prev_status == "deny_requested" else "delivery_failed"
+                if prev_status == "allow_requested":
+                    audit_event = "allow_failed"
+                elif prev_status == "deny_requested":
+                    audit_event = "deny_failed"
+                else:
+                    audit_event = "delivery_failed"
             else:
                 audit_event = clean_outcome
 
@@ -934,6 +1178,7 @@ class ApprovalStore:
                 dispatch_ref=record.dispatch_ref,
                 kind=record.kind,
                 full_content=record.full_content,
+                content_complete=record.content_complete,
                 content_sha256=record.content_sha256,
                 decision=record.decision,
                 outcome=clean_outcome,

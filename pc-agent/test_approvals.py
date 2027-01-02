@@ -16,12 +16,16 @@ from fastapi.testclient import TestClient
 from agent import DEFAULT_THEME, create_app, load_config
 from agy_usage import AgyUsageCache
 from approvals import (
+    ALLOW_BLOCKED_MESSAGE,
     ALLOW_DISABLED_MESSAGE,
+    ALLOW_REQUESTED_MESSAGE,
+    ALLOW_TIMEOUT_MESSAGE,
     DENY_EXECUTION_GRACE_SECONDS,
     DENY_REQUESTED_MESSAGE,
     DENY_TIMEOUT_MESSAGE,
     ApprovalStore,
     compute_content_sha256,
+    evaluate_content_completeness,
 )
 
 EXPECTED_VECTOR_SHA256 = "16229871c2e372109fafb220179abd7ddc9a7512bf5bc365d3e255f07c3b43d1"
@@ -37,6 +41,7 @@ REQUIRED_AUDIT_FIELDS = {
     "dispatch_ref",
     "kind",
     "full_content",
+    "content_complete",
     "content_sha256",
     "decision",
     "outcome",
@@ -82,6 +87,7 @@ def _make_test_app(
     *,
     server_token: str = "ws-server-secret-token-xyz",
     relay_token: str = "relay-local-secret-token-abc",
+    allow_enabled: bool = True,
     approval_store: ApprovalStore | None = None,
     approval_expiry_interval: float = 1.0,
 ):
@@ -96,6 +102,7 @@ def _make_test_app(
                     "relay_token": relay_token,
                     "ttl_seconds": 60,
                     "auto_deny_on_timeout": False,
+                    "allow_enabled": allow_enabled,
                 },
             },
             allow_unicode=True,
@@ -340,7 +347,7 @@ def test_relay_api_dual_layer_auth_loopback_and_relay_token(tmp_path):
 
 
 def test_e2e_two_phase_deny_requested_then_resolved_denied_and_audit(tmp_path):
-    app, _, audit_path, server_token, relay_token = _make_test_app(tmp_path)
+    app, _, audit_path, server_token, relay_token = _make_test_app(tmp_path, allow_enabled=False)
     auth = {"X-Relay-Token": relay_token}
     source_id = "legacy:antigravity:local-secret-approval-id-12345"
 
@@ -350,7 +357,7 @@ def test_e2e_two_phase_deny_requested_then_resolved_denied_and_audit(tmp_path):
                 ws.send_json({"type": "hello", "token": server_token, "protocol_version": "0.8"})
                 welcome = ws.receive_json()
                 assert welcome["type"] == "welcome"
-                assert welcome["protocol_version"] == "0.8"
+                assert welcome["protocol_version"] == "0.9"
                 assert welcome["pending_approval_refs"] == []
                 assert ws.receive_json()["type"] == "agy_usage"
 
@@ -562,7 +569,7 @@ def test_e2e_two_phase_deny_requested_then_resolved_denied_and_audit(tmp_path):
     outcomes = [e["outcome"] for e in entries]
     assert events == [
         "created",
-        "allow_disabled",
+        "allow_blocked",
         "invalid_hash",
         "unknown_ref",
         "deny_requested",
@@ -877,7 +884,7 @@ def test_welcome_pending_approval_refs_and_reconnect_replay_excludes_deny_reques
             assert replayed["type"] == "approval_request"
             assert replayed["approval_ref"] == ref_pending
             assert replayed["title"] == "Pending One"
-            assert replayed["allowed_actions"] == ["deny"]
+            assert replayed["allowed_actions"] == ["allow", "deny"]
             assert "server_now" in replayed
 
             # Confirm deny_requested was NOT replayed as clickable pending
@@ -1308,3 +1315,453 @@ def test_queued_approval_never_displayed_expires_at_max_queue_wait_cap_and_pc_re
     # Late mark_displayed after expiry is a safe no-op
     assert store.mark_displayed(rec2.approval_ref) is None
     assert rec2.status == "expired"
+
+
+def test_evaluate_content_completeness_all_cases():
+    # 1. Small command -> True
+    assert evaluate_content_completeness("command", "Run pytest", None, "pytest -q") == (True, None)
+    assert evaluate_content_completeness("command", "Run pytest", "pytest -q", "pytest -q") == (True, None)
+
+    # 2. Small valid unified diff file_edit (single hunk, multi-hunk, omitted count=1, no-newline marker) -> True
+    valid_diff = (
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1,3 +1,4 @@\n"
+        " import os\n"
+        "+import sys\n"
+        " \n"
+        " print(os.name)\n"
+        "@@ -10 +11 @@\n"
+        "-old_line\n"
+        "+new_line\n"
+        "\\ No newline at end of file\n"
+    )
+    assert evaluate_content_completeness("file_edit", "Edit app.py", valid_diff, valid_diff) == (True, None)
+    assert evaluate_content_completeness("file_edit", "Edit app.py", None, valid_diff) == (True, None)
+
+    # 3. 2001-char diff ending with ellipsis (\u2026) -> False ("ellipsis_truncated")
+    ellipsis_diff = valid_diff + ("+x\n" * 700)[:2000] + "\u2026"
+    assert len(ellipsis_diff) > 2000
+    assert evaluate_content_completeness("file_edit", "Edit big.py", ellipsis_diff, ellipsis_diff) == (
+        False,
+        "ellipsis_truncated",
+    )
+    assert evaluate_content_completeness("command", "Run cmd\u2026", None, "echo hi") == (
+        False,
+        "ellipsis_truncated",
+    )
+
+    # 4. Length >= 2000 WITHOUT ellipsis -> False ("length_cap_reached")
+    long_no_ellipsis = "a" * 2000
+    assert evaluate_content_completeness("command", "Run long", long_no_ellipsis, long_no_ellipsis) == (
+        False,
+        "length_cap_reached",
+    )
+    assert evaluate_content_completeness("command", "t" * 2000, None, "echo ok") == (
+        False,
+        "length_cap_reached",
+    )
+    assert evaluate_content_completeness("command", "Run long", None, "b" * 2000) == (
+        False,
+        "length_cap_reached",
+    )
+
+    # 5. Unified diff hunk mismatch (missing '+' lines or truncated lines) -> False ("diff_hunk_mismatch")
+    missing_plus_diff = "--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,3 @@\n-old1\n-old2\n"
+    assert evaluate_content_completeness("file_edit", "Edit x.py", missing_plus_diff, missing_plus_diff) == (
+        False,
+        "diff_hunk_mismatch",
+    )
+    truncated_hunk_diff = "@@ -1,3 +1,3 @@\n ctx1\n-old1\n+new1\n"
+    assert evaluate_content_completeness("file_edit", "Edit x.py", truncated_hunk_diff, truncated_hunk_diff) == (
+        False,
+        "diff_hunk_mismatch",
+    )
+
+    # 6. file_edit without any @@ hunk header -> False ("missing_diff_hunk")
+    assert evaluate_content_completeness("file_edit", "Edit x.py", "just plain text", "just plain text") == (
+        False,
+        "missing_diff_hunk",
+    )
+
+    # 7. Empty title or full_content -> False ("empty_content")
+    assert evaluate_content_completeness("command", "   ", None, "echo 1") == (False, "empty_content")
+    assert evaluate_content_completeness("command", "Run", None, "  ") == (False, "empty_content")
+
+    # 8. Real Orca dual-hunk file_edit format (path headers + blank separator between hunks + No newline) -> True
+    orca_small_detail = (
+        "C:\\Temp\\probe\\small.txt\n"
+        "C:\\Temp\\probe\\small.txt\n"
+        "\n"
+        "C:\\Temp\\probe\\small.txt\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-B2_SMALL_LINE_3: original content alpha beta\n"
+        "\\ No newline at end of file\n"
+        "+B2_SMALL_LINE_3: allowed via desk-console mobile B2 [OK]\n"
+        "\\ No newline at end of file\n"
+        "\n"
+        "C:\\Temp\\probe\\small.txt\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-B2_SMALL_LINE_4: original content alpha beta\n"
+        "\\ No newline at end of file\n"
+        "+B2_SMALL_LINE_4: small file edit verified [OK]\n"
+        "\\ No newline at end of file"
+    )
+    assert evaluate_content_completeness(
+        "file_edit",
+        "File ../_desk_console_b2_probe/small.txt",
+        orca_small_detail,
+        orca_small_detail,
+    ) == (True, None)
+
+    # 9. Real Orca large.txt truncated detail (2001 chars repeated path header + ellipsis, no @@) -> False
+    orca_large_detail = (("C:\\Temp\\probe\\large.txt\n" * 100)[:2000]) + "\u2026"
+    assert len(orca_large_detail) == 2001
+    assert evaluate_content_completeness(
+        "file_edit",
+        "File ../_desk_console_b2_probe/large.txt",
+        orca_large_detail,
+        orca_large_detail,
+    ) == (False, "ellipsis_truncated")
+
+    # 10. Short (<2000, no ellipsis) file_edit missing hunk lines before next path header -> diff_hunk_mismatch
+    orca_truncated_hunk = (
+        "C:\\Temp\\probe\\small.txt\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-B2_SMALL_LINE_3: original\n"
+        "\n"
+        "C:\\Temp\\probe\\small.txt\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-B2_SMALL_LINE_4: original\n"
+        "+B2_SMALL_LINE_4: updated\n"
+    )
+    assert evaluate_content_completeness(
+        "file_edit",
+        "File ../_desk_console_b2_probe/small.txt",
+        orca_truncated_hunk,
+        orca_truncated_hunk,
+    ) == (False, "diff_hunk_mismatch")
+
+
+def test_phase_b2_allow_e2e_command_and_small_file_edit(tmp_path):
+    app, _, audit_path, server_token, relay_token = _make_test_app(tmp_path, allow_enabled=True)
+    auth = {"X-Relay-Token": relay_token}
+    valid_diff = "--- a/hello.py\n+++ b/hello.py\n@@ -1,2 +1,2 @@\n-x = 1\n+x = 2\n print(x)\n"
+
+    with TestClient(app, client=("127.0.0.1", 8360)) as client:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"type": "hello", "token": server_token, "protocol_version": "0.9"})
+            welcome = ws.receive_json()
+            assert welcome["protocol_version"] == "0.9"
+            assert ws.receive_json()["type"] == "agy_usage"
+
+            # 1. Small command -> allowed_actions == ["allow", "deny"]
+            r_cmd = client.post(
+                "/api/approvals",
+                json=_sample_approval_payload(
+                    kind="command",
+                    title="Run pytest",
+                    full_content="pytest -q",
+                    source_approval_id="orca-allow-cmd-1",
+                ),
+                headers=auth,
+            )
+            assert r_cmd.status_code == 200
+            cmd_data = r_cmd.json()
+            assert cmd_data["content_complete"] is True
+            assert cmd_data["allowed_actions"] == ["allow", "deny"]
+            ref_cmd = cmd_data["approval_ref"]
+            sha_cmd = cmd_data["content_sha256"]
+
+            req_cmd = ws.receive_json()
+            assert req_cmd["type"] == "approval_request"
+            assert req_cmd["allowed_actions"] == ["allow", "deny"]
+            assert req_cmd["content_complete"] is True
+
+            # Long-poll waits on another thread and wakes immediately on allow_requested
+            poll_box: dict = {}
+
+            def _poll():
+                resp = client.get(f"/api/approvals/{ref_cmd}?wait=1&timeout=5", headers=auth)
+                poll_box["status_code"] = resp.status_code
+                poll_box["body"] = resp.json()
+
+            t = threading.Thread(target=_poll)
+            t.start()
+            time.sleep(0.06)
+
+            ws.send_json(
+                {
+                    "type": "approval_decision",
+                    "request_id": "req-allow-cmd",
+                    "approval_ref": ref_cmd,
+                    "decision": "allow",
+                    "content_sha256": sha_cmd,
+                    "reason": "Allowed from desk-console",
+                }
+            )
+            allow_res = ws.receive_json()
+            assert allow_res == {
+                "type": "approval_result",
+                "request_id": "req-allow-cmd",
+                "approval_ref": ref_cmd,
+                "ok": True,
+                "outcome": "allow_requested",
+                "message": ALLOW_REQUESTED_MESSAGE,
+            }
+            # Must NOT broadcast approval_resolved(allowed) yet!
+            ws.send_json({"type": "ping", "timestamp": 701})
+            assert ws.receive_json() == {"type": "pong", "timestamp": 701}
+
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+            assert poll_box["status_code"] == 200
+            assert poll_box["body"]["status"] == "allow_requested"
+            assert poll_box["body"]["decision"] == "allow"
+            assert poll_box["body"]["outcome"] == "allow_requested"
+            assert poll_box["body"]["resolved_at"] is None
+
+            # Reconnect welcome.pending_approval_refs includes allow_requested (not replayed as clickable pending)
+            with client.websocket_connect("/ws") as ws_re:
+                ws_re.send_json({"type": "hello", "token": server_token, "protocol_version": "0.9"})
+                w_re = ws_re.receive_json()
+                assert ref_cmd in w_re["pending_approval_refs"]
+                assert ws_re.receive_json()["type"] == "agy_usage"
+                ws_re.send_json({"type": "ping", "timestamp": 702})
+                assert ws_re.receive_json() == {"type": "pong", "timestamp": 702}
+
+            # Coordinator executes real `orca orchestration approve` -> POST /resolved(allowed)
+            r_fin = client.post(
+                f"/api/approvals/{ref_cmd}/resolved",
+                json={"outcome": "allowed", "message": "Coordinator executed orca approve"},
+                headers=auth,
+            )
+            assert r_fin.status_code == 200
+            assert r_fin.json()["status"] == "allowed"
+            assert r_fin.json()["outcome"] == "allowed"
+            assert r_fin.json()["idempotent"] is False
+
+            ws_resolved = ws.receive_json()
+            assert ws_resolved["type"] == "approval_resolved"
+            assert ws_resolved["approval_ref"] == ref_cmd
+            assert ws_resolved["outcome"] == "allowed"
+
+            # Same terminal outcome idempotent 200; conflicting outcome 409
+            assert (
+                client.post(
+                    f"/api/approvals/{ref_cmd}/resolved",
+                    json={"outcome": "allowed"},
+                    headers=auth,
+                ).json()["idempotent"]
+                is True
+            )
+            assert (
+                client.post(
+                    f"/api/approvals/{ref_cmd}/resolved",
+                    json={"outcome": "denied"},
+                    headers=auth,
+                ).status_code
+                == 409
+            )
+
+            # 2. Small valid file_edit diff -> allowed_actions == ["allow", "deny"]
+            r_edit = client.post(
+                "/api/approvals",
+                json=_sample_approval_payload(
+                    kind="file_edit",
+                    title="Edit hello.py",
+                    detail=valid_diff,
+                    full_content=valid_diff,
+                    content_complete=True,
+                ),
+                headers=auth,
+            )
+            assert r_edit.status_code == 200
+            assert r_edit.json()["content_complete"] is True
+            assert r_edit.json()["allowed_actions"] == ["allow", "deny"]
+            req_edit = ws.receive_json()
+            assert req_edit["allowed_actions"] == ["allow", "deny"]
+
+    raw_audit = audit_path.read_text(encoding="utf-8")
+    assert server_token not in raw_audit
+    assert relay_token not in raw_audit
+    entries = [e for e in _read_audit_entries(audit_path) if e["approval_ref"] == ref_cmd]
+    assert [e["event"] for e in entries] == ["created", "allow_requested", "allowed"]
+    assert entries[1]["content_complete"] is True
+    assert entries[1]["client_ip"] is not None
+    assert entries[1]["source_approval_id"] == "orca-allow-cmd-1"
+
+
+def test_phase_b2_security_blocks_truncated_diff_forged_allowed_timeout_and_kill_switch(tmp_path):
+    now_mono = [3000.0]
+    now_wall = [1_767_182_400.0]
+    audit_path = tmp_path / "audit" / "approvals.jsonl"
+    store = ApprovalStore(
+        audit_log_path=audit_path,
+        default_ttl_seconds=60,
+        allow_enabled=True,
+        clock=lambda: now_mono[0],
+        wall_clock=lambda: now_wall[0],
+    )
+    app, _, _, server_token, relay_token = _make_test_app(
+        tmp_path,
+        allow_enabled=True,
+        approval_store=store,
+        approval_expiry_interval=0.03,
+    )
+    auth = {"X-Relay-Token": relay_token}
+
+    with TestClient(app, client=("127.0.0.1", 8365)) as client:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"type": "hello", "token": server_token, "protocol_version": "0.9"})
+            assert ws.receive_json()["type"] == "welcome"
+            assert ws.receive_json()["type"] == "agy_usage"
+
+            # 1. Truncated diff even when caller passes content_complete=True -> forced False + ["deny"]
+            trunc_diff = "--- a/big.py\n+++ b/big.py\n@@ -1,5 +1,5 @@\n-a\n+b\n" + ("+line\n" * 400) + "\u2026"
+            r_trunc = client.post(
+                "/api/approvals",
+                json=_sample_approval_payload(
+                    kind="file_edit",
+                    title="Edit big.py",
+                    detail=trunc_diff,
+                    full_content=trunc_diff,
+                    content_complete=True,
+                ),
+                headers=auth,
+            )
+            assert r_trunc.status_code == 200
+            assert r_trunc.json()["content_complete"] is False
+            assert r_trunc.json()["allowed_actions"] == ["deny"]
+            ref_trunc = r_trunc.json()["approval_ref"]
+            sha_trunc = r_trunc.json()["content_sha256"]
+
+            ws_trunc = ws.receive_json()
+            assert ws_trunc["content_complete"] is False
+            assert ws_trunc["allowed_actions"] == ["deny"]
+
+            # Attempting WS decision="allow" on truncated diff -> allow_disabled + audit allow_blocked
+            ws.send_json(
+                {
+                    "type": "approval_decision",
+                    "request_id": "req-block-trunc",
+                    "approval_ref": ref_trunc,
+                    "decision": "allow",
+                    "content_sha256": sha_trunc,
+                }
+            )
+            res_block = ws.receive_json()
+            assert res_block["ok"] is False
+            assert res_block["outcome"] == "allow_disabled"
+            assert res_block["message"] == ALLOW_BLOCKED_MESSAGE
+
+            # 2. Security invariant: /resolved(allowed) from pending -> 409 Conflict + audit allow_blocked
+            assert (
+                client.post(
+                    f"/api/approvals/{ref_trunc}/resolved",
+                    json={"outcome": "allowed"},
+                    headers=auth,
+                ).status_code
+                == 409
+            )
+
+            # Transition to deny_requested -> /resolved(allowed) STILL returns 409 Conflict!
+            ws.send_json(
+                {
+                    "type": "approval_decision",
+                    "request_id": "req-deny-trunc",
+                    "approval_ref": ref_trunc,
+                    "decision": "deny",
+                    "content_sha256": sha_trunc,
+                }
+            )
+            assert ws.receive_json()["outcome"] == "deny_requested"
+            assert (
+                client.post(
+                    f"/api/approvals/{ref_trunc}/resolved",
+                    json={"outcome": "allowed"},
+                    headers=auth,
+                ).status_code
+                == 409
+            )
+            # Cleanly resolve ref_trunc as denied so next request starts displayed_activated=True
+            assert (
+                client.post(
+                    f"/api/approvals/{ref_trunc}/resolved",
+                    json={"outcome": "denied"},
+                    headers=auth,
+                ).status_code
+                == 200
+            )
+            assert ws.receive_json()["outcome"] == "denied"
+
+            # 3. allow_requested timeout past 60s grace -> delivery_failed + audit allow_failed
+            r_to = client.post(
+                "/api/approvals",
+                json=_sample_approval_payload(kind="command", title="Timeout Allow", full_content="echo to"),
+                headers=auth,
+            )
+            ref_to = r_to.json()["approval_ref"]
+            sha_to = r_to.json()["content_sha256"]
+            assert ws.receive_json()["allowed_actions"] == ["allow", "deny"]
+
+            now_mono[0] += 59.0
+            now_wall[0] += 59.0
+            ws.send_json(
+                {
+                    "type": "approval_decision",
+                    "request_id": "req-allow-to",
+                    "approval_ref": ref_to,
+                    "decision": "allow",
+                    "content_sha256": sha_to,
+                }
+            )
+            assert ws.receive_json()["outcome"] == "allow_requested"
+
+            # 59s inside grace window -> still allow_requested
+            now_mono[0] += 59.0
+            now_wall[0] += 59.0
+            assert store.expire_due() == []
+            assert client.get(f"/api/approvals/{ref_to}", headers=auth).json()["status"] == "allow_requested"
+
+            # Past 60s grace window -> fail-closed delivery_failed with ALLOW_TIMEOUT_MESSAGE
+            now_mono[0] += 2.0
+            now_wall[0] += 2.0
+            ws_fail = ws.receive_json()
+            assert ws_fail["type"] == "approval_resolved"
+            assert ws_fail["approval_ref"] == ref_to
+            assert ws_fail["outcome"] == "delivery_failed"
+            assert ws_fail["message"] == ALLOW_TIMEOUT_MESSAGE
+
+            # 4. Global kill switch allow_enabled=False -> reverts cleanly to Deny-only
+            store.allow_enabled = False
+            r_off = client.post(
+                "/api/approvals",
+                json=_sample_approval_payload(kind="command", title="Kill Switch", full_content="echo off"),
+                headers=auth,
+            )
+            assert r_off.json()["allowed_actions"] == ["deny"]
+            ref_off = r_off.json()["approval_ref"]
+            sha_off = r_off.json()["content_sha256"]
+            assert ws.receive_json()["allowed_actions"] == ["deny"]
+
+            ws.send_json(
+                {
+                    "type": "approval_decision",
+                    "request_id": "req-kill-allow",
+                    "approval_ref": ref_off,
+                    "decision": "allow",
+                    "content_sha256": sha_off,
+                }
+            )
+            res_off = ws.receive_json()
+            assert res_off["ok"] is False
+            assert res_off["outcome"] == "allow_disabled"
+
+    entries = _read_audit_entries(audit_path)
+    trunc_events = [e["event"] for e in entries if e["approval_ref"] == ref_trunc]
+    assert trunc_events.count("allow_blocked") == 3  # WS allow + /resolved(allowed) on pending + on deny_requested
+    to_events = [e["event"] for e in entries if e["approval_ref"] == ref_to]
+    assert to_events == ["created", "allow_requested", "allow_failed"]
+    off_events = [e["event"] for e in entries if e["approval_ref"] == ref_off]
+    assert off_events == ["created", "allow_blocked"]

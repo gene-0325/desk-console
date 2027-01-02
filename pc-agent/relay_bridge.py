@@ -28,6 +28,7 @@ from typing import Any, Callable
 
 import yaml
 
+from approvals import evaluate_content_completeness
 from orca_watcher import (
     KNOWN_AGENTS,
     VALID_KINDS,
@@ -38,7 +39,7 @@ from orca_watcher import (
     extract_outcome_by,
     extract_task_title_from_body,
     infer_agent_from_approval_id,
-    infer_kind,
+    infer_approval_kind,
     item_sort_key,
     parse_payload,
     sanitize_session_label,
@@ -48,11 +49,12 @@ BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = BASE_DIR / "config.yaml"
 DEFAULT_STATE_FILE_PATH = BASE_DIR / "audit" / "relay_bridge_state.json"
 
-TERMINAL_STATUSES = frozenset({"denied", "already_resolved", "delivery_failed", "expired"})
-VALID_OUTCOMES = ("denied", "already_resolved", "delivery_failed", "expired")
+TERMINAL_STATUSES = frozenset({"allowed", "denied", "already_resolved", "delivery_failed", "expired"})
+VALID_OUTCOMES = ("allowed", "denied", "already_resolved", "delivery_failed", "expired")
 
 STATE_RETENTION_SECONDS = 24 * 60 * 60
 DEFAULT_DENY_REASON = "Denied from desk-console"
+DEFAULT_ALLOW_REASON = "Allowed from desk-console"
 WAIT_FALLBACK_MESSAGE = "轉交等待異常或逾時，請直接於電腦端處理"
 
 
@@ -470,12 +472,13 @@ def cmd_forward(
         )
         kind = (args.kind or "").strip() or inbox_item["kind"]
         title = inbox_item["title"]
+        detail_opt: str | None = inbox_item.get("detail")
         full_content = inbox_item["full_content"]
-        content_complete = (
-            _parse_bool_flag(args.content_complete)
-            if args.content_complete is not None
-            else inbox_item["content_complete"]
-        )
+        evaluated_complete, _ = evaluate_content_completeness(kind, title, detail_opt, full_content)
+        if args.content_complete is not None:
+            content_complete = _parse_bool_flag(args.content_complete) and evaluated_complete
+        else:
+            content_complete = bool(inbox_item["content_complete"]) and evaluated_complete
     else:
         dispatch_id = str(
             args.dispatch
@@ -490,6 +493,8 @@ def cmd_forward(
         if not title:
             return 1, {"ok": False, "error": "--title is required in direct mode"}
 
+        raw_detail_val = args.detail if args.detail is not None else file_data.get("detail")
+        detail_opt = str(raw_detail_val) if raw_detail_val is not None else None
         raw_full = (
             args.full_content
             if args.full_content is not None
@@ -515,18 +520,20 @@ def cmd_forward(
         )
 
         raw_kind = args.kind or file_data.get("kind")
-        kind = (
-            str(raw_kind).strip()
-            if raw_kind and str(raw_kind).strip() in VALID_KINDS
-            else infer_kind(raw_kind, title, full_content)
+        kind = infer_approval_kind(
+            title,
+            detail_opt,
+            explicit_kind=str(raw_kind).strip() if raw_kind else None,
+            full_content=full_content,
         )
 
+        evaluated_complete, _ = evaluate_content_completeness(kind, title, detail_opt, full_content)
         if args.content_complete is not None:
-            content_complete = _parse_bool_flag(args.content_complete)
+            content_complete = _parse_bool_flag(args.content_complete) and evaluated_complete
         elif "content_complete" in file_data:
-            content_complete = _parse_bool_flag(file_data["content_complete"])
+            content_complete = _parse_bool_flag(file_data["content_complete"]) and evaluated_complete
         else:
-            content_complete = True
+            content_complete = evaluated_complete
 
     post_payload: dict[str, Any] = {
         "source": "orca_worker",
@@ -536,6 +543,7 @@ def cmd_forward(
         "source_approval_id": approval_id,
         "kind": kind if kind in VALID_KINDS else "command",
         "title": title,
+        "detail": detail_opt,
         "full_content": full_content,
         "content_complete": content_complete,
         "ttl_seconds": ttl_seconds,
@@ -582,6 +590,13 @@ def cmd_forward(
     reused_existing = bool(resp.body.get("reused_existing", False))
     server_status = str(resp.body.get("status") or "pending")
     server_outcome = resp.body.get("outcome")
+    server_content_complete = bool(resp.body.get("content_complete", content_complete))
+    raw_allowed_actions = resp.body.get("allowed_actions")
+    allowed_actions = (
+        [str(a) for a in raw_allowed_actions]
+        if isinstance(raw_allowed_actions, list)
+        else ["deny"]
+    )
     now_iso = _utc_now_iso(now_epoch)
 
     local_status = "forwarded" if server_status == "pending" else server_status
@@ -607,6 +622,8 @@ def cmd_forward(
             "approval_id": approval_id,
             "approval_ref": approval_ref,
             "dispatch_id": dispatch_id,
+            "content_complete": server_content_complete,
+            "allowed_actions": allowed_actions,
             "expires_at": expires_at,
             "notified_clients": notified_clients,
         },
@@ -715,6 +732,31 @@ def cmd_wait(
 
             status = str(resp.body.get("status") or "")
             outcome = resp.body.get("outcome")
+
+            if status == "allow_requested":
+                settled = True
+                _update_state_entry(
+                    args.state_file,
+                    approval_id=approval_id,
+                    approval_ref=approval_ref,
+                    status="allow_requested",
+                    outcome="allow_requested",
+                    secrets_to_hide=secrets_tuple,
+                    now_epoch=now_fn(),
+                )
+                reason = str(resp.body.get("reason") or "").strip() or DEFAULT_ALLOW_REASON
+                return 0, _sanitize_obj(
+                    {
+                        "ok": True,
+                        "action": "allow",
+                        "approval_ref": approval_ref,
+                        "approval_id": approval_id,
+                        "dispatch_id": dispatch_id,
+                        "content_complete": bool(resp.body.get("content_complete", True)),
+                        "reason": reason,
+                    },
+                    secrets_tuple,
+                )
 
             if status == "deny_requested":
                 settled = True

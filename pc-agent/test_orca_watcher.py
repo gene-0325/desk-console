@@ -196,7 +196,7 @@ def test_startup_baseline_blocks_old_open_escalations_and_pushes_only_new_ones(t
     assert msg["type"] == "approval_request"
     assert msg["title"] == "Run flutter test"
     assert msg["full_content"] == "flutter test"
-    assert msg["allowed_actions"] == ["deny"]
+    assert msg["allowed_actions"] == ["allow", "deny"]
     assert new_id not in json.dumps(msg)
 
     # Second poll does not duplicate
@@ -575,3 +575,231 @@ def test_watcher_error_backoff_cap_warning_throttling_and_recovery(tmp_path, cap
     combined_logs = "\n".join(r.getMessage() for r in caplog.records)
     assert secret not in combined_logs
     assert "[REDACTED]" in combined_logs
+
+
+def test_watcher_completeness_evaluation_and_allow_requested_answered_handling(tmp_path):
+    t0 = datetime(2027, 1, 2, 8, 25, 0, tzinfo=timezone.utc)
+    now_utc = [t0]
+    store = ApprovalStore(audit_log_path=tmp_path / "audit" / "approvals.jsonl", allow_enabled=True)
+
+    id_small_diff = "legacy:antigravity:watcher-small-diff"
+    id_trunc_diff = "legacy:antigravity:watcher-trunc-diff"
+    id_pc_allow = "legacy:antigravity:watcher-pc-answered-allow"
+    valid_diff = "--- a/a.py\n+++ b/a.py\n@@ -1,1 +1,1 @@\n-a = 1\n+a = 2\n"
+    trunc_diff = "--- a/b.py\n+++ b/b.py\n@@ -1,4 +1,4 @@\n-x\n+y\n\u2026"
+
+    inbox_messages: list[dict[str, Any]] = []
+    watcher = OrcaInboxWatcher(
+        store,
+        ttl_seconds=60,
+        which_fn=lambda _: "orca.exe",
+        runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, _wrap_inbox(list(inbox_messages)), ""),
+        now_utc_fn=lambda: now_utc[0],
+    )
+    watcher.initialize_baseline()
+
+    now_utc[0] = t0 + timedelta(seconds=2)
+    inbox_messages.extend(
+        [
+            _inbox_msg(
+                sequence=1,
+                approval_id=id_small_diff,
+                state="open",
+                title="edit_file a.py",
+                detail=valid_diff,
+                created_at=now_utc[0],
+            ),
+            _inbox_msg(
+                sequence=2,
+                approval_id=id_trunc_diff,
+                state="open",
+                title="edit_file b.py",
+                detail=trunc_diff,
+                created_at=now_utc[0],
+            ),
+            _inbox_msg(
+                sequence=3,
+                approval_id=id_pc_allow,
+                state="open",
+                title="Run echo ok",
+                detail="echo ok",
+                created_at=now_utc[0],
+            ),
+        ]
+    )
+    broadcasts = watcher.poll_once()
+    by_title = {b["title"]: b for b in broadcasts}
+    assert by_title["edit_file a.py"]["content_complete"] is True
+    assert by_title["edit_file a.py"]["allowed_actions"] == ["allow", "deny"]
+    assert by_title["edit_file b.py"]["content_complete"] is False
+    assert by_title["edit_file b.py"]["allowed_actions"] == ["deny"]
+
+    rec_coord_allow = store.get_by_source_approval_id(id_small_diff)
+    rec_pc_allow = store.get_by_source_approval_id(id_pc_allow)
+    assert rec_coord_allow and rec_pc_allow
+
+    # Move both into allow_requested
+    store.handle_decision(
+        approval_ref=rec_coord_allow.approval_ref,
+        decision="allow",
+        content_sha256=rec_coord_allow.content_sha256,
+        client_ip="192.168.1.50",
+    )
+    store.handle_decision(
+        approval_ref=rec_pc_allow.approval_ref,
+        decision="allow",
+        content_sha256=rec_pc_allow.content_sha256,
+        client_ip="192.168.1.50",
+    )
+
+    # Coordinator answered id_small_diff -> watcher MUST NOT overwrite allow_requested!
+    # worker-chat answered id_pc_allow -> watcher MUST immediately resolve to already_resolved!
+    now_utc[0] = t0 + timedelta(seconds=4)
+    inbox_messages.extend(
+        [
+            _inbox_msg(
+                sequence=4,
+                approval_id=id_small_diff,
+                state="answered",
+                outcome_by="coordinator",
+                created_at=now_utc[0],
+            ),
+            _inbox_msg(
+                sequence=5,
+                approval_id=id_pc_allow,
+                state="answered",
+                outcome_by="worker-chat",
+                created_at=now_utc[0],
+            ),
+        ]
+    )
+    resolved = watcher.poll_once()
+    assert len(resolved) == 1
+    assert resolved[0]["approval_ref"] == rec_pc_allow.approval_ref
+    assert resolved[0]["outcome"] == "already_resolved"
+    assert rec_coord_allow.status == "allow_requested"
+
+    # Coordinator finishes /resolved(allowed) cleanly
+    final_rec, allowed_bcast, idem = store.resolve_external(
+        approval_ref=rec_coord_allow.approval_ref,
+        outcome="allowed",
+    )
+    assert final_rec is not None and final_rec.status == "allowed"
+    assert idem is False and allowed_bcast is not None and allowed_bcast["outcome"] == "allowed"
+
+
+def test_watcher_real_orca_file_prefix_classification_and_command_with_file_edit_substring(tmp_path):
+    """Regression test: 'File ...' escalations classify as file_edit; shell cmds mentioning 'file_edit' stay command."""
+    t0 = datetime(2027, 1, 2, 8, 45, 0, tzinfo=timezone.utc)
+    now_utc = [t0]
+    audit_path = tmp_path / "audit" / "approvals.jsonl"
+    store = ApprovalStore(audit_log_path=audit_path, allow_enabled=True)
+
+    id_small = "legacy:antigravity:real-small-txt"
+    id_large = "legacy:antigravity:real-large-txt"
+    id_short_no_hunk = "legacy:antigravity:short-file-no-hunk"
+    id_shell_cmd = "legacy:antigravity:shell-mentioning-file-edit"
+
+    small_detail = (
+        "C:\\Temp\\probe\\small.txt\n"
+        "C:\\Temp\\probe\\small.txt\n"
+        "\n"
+        "C:\\Temp\\probe\\small.txt\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-B2_SMALL_LINE_3: original content alpha beta\n"
+        "\\ No newline at end of file\n"
+        "+B2_SMALL_LINE_3: allowed via desk-console mobile B2 [OK]\n"
+        "\\ No newline at end of file\n"
+        "\n"
+        "C:\\Temp\\probe\\small.txt\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-B2_SMALL_LINE_4: original content alpha beta\n"
+        "\\ No newline at end of file\n"
+        "+B2_SMALL_LINE_4: small file edit verified [OK]\n"
+        "\\ No newline at end of file"
+    )
+    large_detail = (("C:\\Temp\\probe\\large.txt\n" * 100)[:2000]) + "\u2026"
+    short_no_hunk_detail = "C:\\Temp\\probe\\notes.txt\n(no unified diff hunk here)"
+
+    inbox_messages: list[dict[str, Any]] = []
+    watcher = OrcaInboxWatcher(
+        store,
+        ttl_seconds=60,
+        which_fn=lambda _: "orca.exe",
+        runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, _wrap_inbox(list(inbox_messages)), ""),
+        now_utc_fn=lambda: now_utc[0],
+    )
+    watcher.initialize_baseline()
+
+    now_utc[0] = t0 + timedelta(seconds=2)
+    inbox_messages.extend(
+        [
+            _inbox_msg(
+                sequence=10,
+                approval_id=id_small,
+                state="open",
+                title="File ../_desk_console_b2_probe/small.txt",
+                detail=small_detail,
+                created_at=now_utc[0],
+            ),
+            _inbox_msg(
+                sequence=11,
+                approval_id=id_large,
+                state="open",
+                title="File ../_desk_console_b2_probe/large.txt",
+                detail=large_detail,
+                created_at=now_utc[0],
+            ),
+            _inbox_msg(
+                sequence=12,
+                approval_id=id_short_no_hunk,
+                state="open",
+                title="File ../_desk_console_b2_probe/notes.txt",
+                detail=short_no_hunk_detail,
+                created_at=now_utc[0],
+            ),
+            _inbox_msg(
+                sequence=13,
+                approval_id=id_shell_cmd,
+                state="open",
+                title='orca orchestration send --from id --type worker_done --body "Fixed file_edit hunk validation"',
+                detail=None,
+                created_at=now_utc[0],
+            ),
+        ]
+    )
+
+    broadcasts = watcher.poll_once()
+    by_title = {b["title"]: b for b in broadcasts}
+
+    # 1. small.txt -> file_edit, content_complete=True, Allow unlocked
+    small_msg = by_title["File ../_desk_console_b2_probe/small.txt"]
+    assert small_msg["kind"] == "file_edit"
+    assert small_msg["content_complete"] is True
+    assert small_msg["allowed_actions"] == ["allow", "deny"]
+
+    # 2. large.txt (2001 chars + ellipsis) -> file_edit, content_complete=False, Allow locked
+    large_msg = by_title["File ../_desk_console_b2_probe/large.txt"]
+    assert large_msg["kind"] == "file_edit"
+    assert large_msg["content_complete"] is False
+    assert large_msg["allowed_actions"] == ["deny"]
+
+    # 3. Short (<2000, no ellipsis) file_edit without @@ hunk -> file_edit, fail-closed Allow locked!
+    no_hunk_msg = by_title["File ../_desk_console_b2_probe/notes.txt"]
+    assert no_hunk_msg["kind"] == "file_edit"
+    assert no_hunk_msg["content_complete"] is False
+    assert no_hunk_msg["allowed_actions"] == ["deny"]
+
+    # 4. Shell command mentioning 'file_edit' with detail=None -> stays command (NOT file_edit)!
+    shell_msg = by_title['orca orchestration send --from id --type worker_done --body "Fixed file_edit hunk validation"']
+    assert shell_msg["kind"] == "command"
+    assert shell_msg["content_complete"] is True
+    assert shell_msg["allowed_actions"] == ["allow", "deny"]
+
+    # Confirm audit log recorded exact kinds
+    entries = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    kinds_by_source = {e["source_approval_id"]: e["kind"] for e in entries}
+    assert kinds_by_source[id_small] == "file_edit"
+    assert kinds_by_source[id_large] == "file_edit"
+    assert kinds_by_source[id_short_no_hunk] == "file_edit"
+    assert kinds_by_source[id_shell_cmd] == "command"

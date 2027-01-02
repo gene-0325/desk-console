@@ -393,7 +393,7 @@ def test_put_buttons_icon_image_validation_ws_broadcast_and_orphan_cleanup(tmp_p
     with local.websocket_connect("/ws") as ws:
         ws.send_json({"type": "hello", "token": "icon-secret-token", "protocol_version": "0.7"})
         welcome = ws.receive_json()
-        assert welcome["protocol_version"] == "0.8"
+        assert welcome["protocol_version"] == "0.9"
         assert ws.receive_json()["type"] == "agy_usage"
 
         r_save = local.put("/api/buttons", json=initial_payload)
@@ -464,7 +464,7 @@ def test_put_buttons_icon_image_validation_ws_broadcast_and_orphan_cleanup(tmp_p
     with local.websocket_connect("/ws") as ws_welcome:
         ws_welcome.send_json({"type": "hello", "token": "icon-secret-token", "protocol_version": "0.7"})
         welcome2 = ws_welcome.receive_json()
-        assert welcome2["protocol_version"] == "0.8"
+        assert welcome2["protocol_version"] == "0.9"
         assert ws_welcome.receive_json()["type"] == "agy_usage"
         assert welcome2["buttons"][0]["icon_image"] == icon_replacement
         assert welcome2["buttons"][1]["icon_image"] == icon_shared

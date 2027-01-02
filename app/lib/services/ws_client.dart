@@ -61,14 +61,16 @@ enum ApprovalItemStatus {
   unknownResult,
 }
 
-/// Immutable queue item representing an active Protocol v0.8 `approval_request`
-/// and its client-side verification, countdown, and Stage A deny state.
+/// Immutable queue item representing an active Protocol v0.9 `approval_request`
+/// and its client-side hash/completeness verification, countdown, and two-phase
+/// allow/deny state.
 @immutable
 class ApprovalQueueItem {
   const ApprovalQueueItem({
     required this.request,
     this.status = ApprovalItemStatus.pending,
     this.pendingRequestId,
+    this.pendingDecision,
     this.outcome,
     this.statusMessage,
     this.resolvedAt,
@@ -77,12 +79,14 @@ class ApprovalQueueItem {
     this.displayedAt,
   });
 
+  static const Duration amberWarningThreshold = Duration(seconds: 15);
   static const Duration warningThreshold = Duration(seconds: 10);
   static const Duration denyLockThreshold = Duration(seconds: 3);
 
   final ApprovalRequestMessage request;
   final ApprovalItemStatus status;
   final String? pendingRequestId;
+  final String? pendingDecision;
   final String? outcome;
   final String? statusMessage;
   final DateTime? resolvedAt;
@@ -92,6 +96,11 @@ class ApprovalQueueItem {
 
   String get approvalRef => request.approvalRef;
   bool get hashValid => request.hashValid;
+  bool get localCompletenessOk => request.localCompletenessOk;
+  String? get localCompletenessFailureReason =>
+      request.localCompletenessFailureReason;
+  bool get effectiveContentComplete => request.effectiveContentComplete;
+  bool get canAllow => request.canAllow;
   bool get isPending => status == ApprovalItemStatus.pending;
   bool get isSending => status == ApprovalItemStatus.sending;
   bool get isForwarding => status == ApprovalItemStatus.forwarding;
@@ -150,9 +159,9 @@ class ApprovalQueueItem {
     return remainingAt(now) <= denyLockThreshold;
   }
 
-  /// Stage A Deny button is enabled ONLY when connected, hash verification
-  /// passed, item is pending, not expired, strictly > 3s remaining, and server
-  /// permits `"deny"`.
+  /// Deny button is enabled ONLY when connected, hash verification passed,
+  /// item is pending, not expired, strictly > 3s remaining, and server permits
+  /// `"deny"`.
   bool canDeny({
     required bool isConnected,
     required DateTime now,
@@ -166,15 +175,36 @@ class ApprovalQueueItem {
     return request.allowedActions.contains(ApprovalDecisionMessage.decisionDeny);
   }
 
+  /// Phase B (Plan B2) remote Allow is enabled ONLY when connected, hash
+  /// verification passed, dual-end completeness & kind eligibility ([canAllow])
+  /// passed, item is pending, not expired, and strictly > 3s remaining.
+  bool canAllowNow({
+    required bool isConnected,
+    required DateTime now,
+  }) {
+    if (!isConnected ||
+        !hashValid ||
+        !canAllow ||
+        status != ApprovalItemStatus.pending) {
+      return false;
+    }
+    if (isExpiredAt(now) || isNearExpiryLockedAt(now)) {
+      return false;
+    }
+    return true;
+  }
+
   /// Safe local dismiss is shown whenever the card is locked (forwarding,
-  /// expired, <= 3s lock, denied, already_resolved, delivery_failed,
+  /// expired, <= 3s lock, allowed, denied, already_resolved, delivery_failed,
   /// disconnected, timeout/unknown, or hashValid == false) and not currently
   /// awaiting the initial 5s send ack.
   bool canDismiss({
     required bool isConnected,
     required DateTime now,
   }) {
-    return !isSending && !canDeny(isConnected: isConnected, now: now);
+    return !isSending &&
+        !canDeny(isConnected: isConnected, now: now) &&
+        !canAllowNow(isConnected: isConnected, now: now);
   }
 
   ApprovalQueueItem copyWith({
@@ -182,6 +212,8 @@ class ApprovalQueueItem {
     ApprovalItemStatus? status,
     String? pendingRequestId,
     bool clearPendingRequestId = false,
+    String? pendingDecision,
+    bool clearPendingDecision = false,
     String? outcome,
     bool clearOutcome = false,
     String? statusMessage,
@@ -197,6 +229,9 @@ class ApprovalQueueItem {
       pendingRequestId: clearPendingRequestId
           ? null
           : (pendingRequestId ?? this.pendingRequestId),
+      pendingDecision: clearPendingDecision
+          ? null
+          : (pendingDecision ?? this.pendingDecision),
       outcome: clearOutcome ? null : (outcome ?? this.outcome),
       statusMessage: clearStatusMessage
           ? null
@@ -215,6 +250,7 @@ class ApprovalQueueItem {
         other.request == request &&
         other.status == status &&
         other.pendingRequestId == pendingRequestId &&
+        other.pendingDecision == pendingDecision &&
         other.outcome == outcome &&
         other.statusMessage == statusMessage &&
         other.resolvedAt == resolvedAt &&
@@ -228,6 +264,7 @@ class ApprovalQueueItem {
         request,
         status,
         pendingRequestId,
+        pendingDecision,
         outcome,
         statusMessage,
         resolvedAt,
@@ -562,7 +599,7 @@ class DeskConsoleController extends ChangeNotifier {
     _notifySafely();
   }
 
-  /// Sends a Stage A deny-only `approval_decision` for [approvalRef].
+  /// Sends a deny `approval_decision` for [approvalRef].
   ///
   /// Strictly enforces client-side preconditions: connected, `hashValid == true`,
   /// pending status, not expired, and remaining time > 3s. Transitions item to
@@ -571,7 +608,7 @@ class DeskConsoleController extends ChangeNotifier {
   /// Returns `true` if the deny decision frame was transmitted over WebSocket.
   bool denyApproval(
     String approvalRef, {
-    String reason = ApprovalDecisionMessage.defaultReason,
+    String reason = ApprovalDecisionMessage.defaultDenyReason,
   }) {
     if (_disposed) {
       return false;
@@ -594,6 +631,7 @@ class DeskConsoleController extends ChangeNotifier {
     _approvalQueue[index] = item.copyWith(
       status: ApprovalItemStatus.sending,
       pendingRequestId: requestId,
+      pendingDecision: ApprovalDecisionMessage.decisionDeny,
       statusMessage: '正在傳送拒絕決定...',
     );
 
@@ -610,6 +648,87 @@ class DeskConsoleController extends ChangeNotifier {
         requestId: requestId,
         approvalRef: approvalRef,
         contentSha256: item.request.contentSha256,
+        decision: ApprovalDecisionMessage.decisionDeny,
+        reason: reason,
+      ),
+    );
+    if (!sent) {
+      _approvalDecisionTimers.remove(approvalRef)?.cancel();
+      final currentIdx = _indexOfApproval(approvalRef);
+      if (currentIdx >= 0) {
+        _approvalQueue[currentIdx] = _approvalQueue[currentIdx].copyWith(
+          status: ApprovalItemStatus.unknownResult,
+          clearPendingRequestId: true,
+          clearOutcome: true,
+          statusMessage: '結果不明，請至電腦確認',
+        );
+        if (currentIdx == 0) {
+          _scheduleApprovalAutoDismiss(
+            approvalRef,
+            approvalFailureAutoDismissDelay,
+          );
+        }
+      }
+      _syncApprovalTicker();
+      _notifySafely();
+      return false;
+    }
+
+    return true;
+  }
+
+  /// Sends a Phase B (Plan B2) conditional remote allow `approval_decision`
+  /// for [approvalRef].
+  ///
+  /// Strictly enforces client-side preconditions: connected, pending status,
+  /// `hashValid == true`, `canAllow == true` (`allowedActions.contains('allow')`,
+  /// `effectiveContentComplete`, kind in `{command, file_edit}`), not expired,
+  /// and strictly > 3s remaining.
+  ///
+  /// Returns `true` if the allow decision frame was transmitted over WebSocket.
+  bool allowApproval(
+    String approvalRef, {
+    String reason = ApprovalDecisionMessage.defaultAllowReason,
+  }) {
+    if (_disposed) {
+      return false;
+    }
+    if (!isConnected || _channel == null) {
+      return false;
+    }
+
+    final index = _indexOfApproval(approvalRef);
+    if (index < 0) {
+      return false;
+    }
+    final item = _approvalQueue[index];
+    final now = _now();
+    if (!item.canAllowNow(isConnected: isConnected, now: now)) {
+      return false;
+    }
+
+    final requestId = _requestIdGenerator();
+    _approvalQueue[index] = item.copyWith(
+      status: ApprovalItemStatus.sending,
+      pendingRequestId: requestId,
+      pendingDecision: ApprovalDecisionMessage.decisionAllow,
+      statusMessage: '正在傳送允許決定...',
+    );
+
+    _approvalDecisionTimers.remove(approvalRef)?.cancel();
+    _approvalForwardTimers.remove(approvalRef)?.cancel();
+    _approvalDecisionTimers[approvalRef] = Timer(approvalDecisionTimeout, () {
+      _handleApprovalDecisionTimeout(approvalRef, requestId);
+    });
+    _syncApprovalTicker();
+    _notifySafely();
+
+    final sent = _sendProtocolMessage(
+      ApprovalDecisionMessage(
+        requestId: requestId,
+        approvalRef: approvalRef,
+        contentSha256: item.request.contentSha256,
+        decision: ApprovalDecisionMessage.decisionAllow,
         reason: reason,
       ),
     );
@@ -1544,19 +1663,27 @@ class DeskConsoleController extends ChangeNotifier {
     _approvalForwardTimers.remove(ref)?.cancel();
 
     final now = _now();
-    // Phase 1 ack: backend accepted deny and forwarded to PC coordinator
-    // (extending server-side grace to DENY_EXECUTION_GRACE_SECONDS = 60s).
+    // Phase 1 ack: backend accepted deny or allow and forwarded to PC
+    // coordinator (extending server-side grace to 60s).
     // Never expire locally against the pre-extension expiresAt once accepted.
-    if (result.ok && result.outcome == ApprovalOutcome.denyRequested) {
+    if (result.ok &&
+        (result.outcome == ApprovalOutcome.denyRequested ||
+            result.outcome == ApprovalOutcome.allowRequested)) {
       if (item.isResolved && !item.expiredLocally) {
         return;
       }
+      final isAllowPhase = result.outcome == ApprovalOutcome.allowRequested;
       _approvalAutoDismissTimers.remove(ref)?.cancel();
       _approvalQueue[index] = item.copyWith(
         status: ApprovalItemStatus.forwarding,
         clearPendingRequestId: true,
-        outcome: ApprovalOutcome.denyRequested,
-        statusMessage: '已送出，等待電腦端執行拒絕…',
+        pendingDecision: isAllowPhase
+            ? ApprovalDecisionMessage.decisionAllow
+            : ApprovalDecisionMessage.decisionDeny,
+        outcome: result.outcome,
+        statusMessage: isAllowPhase
+            ? '已送出，等待電腦端執行允許…'
+            : '已送出，等待電腦端執行拒絕…',
         expiredLocally: false,
       );
       _approvalForwardTimers[ref] = Timer(approvalForwardTimeout, () {
@@ -1571,7 +1698,9 @@ class DeskConsoleController extends ChangeNotifier {
     // even if outcome is unexpected or malformed.
     final effectiveOutcome = !result.ok &&
             (result.outcome == ApprovalOutcome.denied ||
-                result.outcome == ApprovalOutcome.denyRequested)
+                result.outcome == ApprovalOutcome.denyRequested ||
+                result.outcome == ApprovalOutcome.allowed ||
+                result.outcome == ApprovalOutcome.allowRequested)
         ? ApprovalOutcome.deliveryFailed
         : result.outcome;
 
@@ -1590,6 +1719,7 @@ class DeskConsoleController extends ChangeNotifier {
         outcome: effectiveOutcome,
         rawMessage: result.message,
         ok: result.ok,
+        pendingDecision: item.pendingDecision,
       ),
       resolvedAt: now.toUtc(),
       expiredLocally: effectiveOutcome == ApprovalOutcome.expired
@@ -1634,6 +1764,7 @@ class DeskConsoleController extends ChangeNotifier {
       statusMessage: _resolveApprovalStatusMessage(
         outcome: message.outcome,
         rawMessage: message.message,
+        pendingDecision: item.pendingDecision,
       ),
       resolvedAt: message.resolvedAt ?? _now().toUtc(),
       expiredLocally: message.outcome == ApprovalOutcome.expired
@@ -1666,7 +1797,9 @@ class DeskConsoleController extends ChangeNotifier {
       return null;
     }
     return switch (outcome) {
-      ApprovalOutcome.denied => approvalDeniedAutoDismissDelay,
+      ApprovalOutcome.allowed ||
+      ApprovalOutcome.denied =>
+        approvalDeniedAutoDismissDelay,
       ApprovalOutcome.alreadyResolved =>
         approvalAlreadyResolvedAutoDismissDelay,
       ApprovalOutcome.expired => approvalExpiredAutoDismissDelay,
@@ -1879,24 +2012,38 @@ class DeskConsoleController extends ChangeNotifier {
     required String outcome,
     required String rawMessage,
     bool ok = true,
+    String? pendingDecision,
   }) {
     final trimmed = rawMessage.trim();
+    final isAllowAction =
+        pendingDecision == ApprovalDecisionMessage.decisionAllow;
     return switch (outcome) {
+      ApprovalOutcome.allowRequested => '已送出，等待電腦端執行允許…',
       ApprovalOutcome.denyRequested => '已送出，等待電腦端執行拒絕…',
+      ApprovalOutcome.allowed => '已允許此請求',
       ApprovalOutcome.denied => '已拒絕此請求',
       ApprovalOutcome.expired => '已逾時失效，請於電腦處理',
       ApprovalOutcome.alreadyResolved => '此請求已在電腦端處理',
-      ApprovalOutcome.allowDisabled =>
-        '階段 A 停用允許操作，未能替你拒絕，請直接於電腦端處理（不會自動允許）',
-      ApprovalOutcome.invalidHash =>
-        '內容雜湊驗證失敗，未能替你拒絕，請直接於電腦端處理（不會自動允許）',
-      ApprovalOutcome.deliveryFailed => '未能替你拒絕，請直接於電腦端處理（不會自動允許）',
-      ApprovalOutcome.unknownRef =>
-        '找不到對應的批核請求，未能替你拒絕，請直接於電腦端處理（不會自動允許）',
+      ApprovalOutcome.allowDisabled => isAllowAction
+          ? '此請求不允許遠端允許，請直接於電腦端處理'
+          : '階段 A 停用允許操作，未能替你拒絕，請直接於電腦端處理（不會自動允許）',
+      ApprovalOutcome.invalidHash => isAllowAction
+          ? '內容雜湊驗證失敗，未能替你允許，請直接於電腦端處理'
+          : '內容雜湊驗證失敗，未能替你拒絕，請直接於電腦端處理（不會自動允許）',
+      ApprovalOutcome.deliveryFailed => isAllowAction
+          ? '未能替你允許，請直接於電腦端處理'
+          : '未能替你拒絕，請直接於電腦端處理（不會自動允許）',
+      ApprovalOutcome.unknownRef => isAllowAction
+          ? '找不到對應的批核請求，未能替你允許，請直接於電腦端處理'
+          : '找不到對應的批核請求，未能替你拒絕，請直接於電腦端處理（不會自動允許）',
       _ => (!ok || ApprovalOutcome.isFailureOutcome(outcome))
-          ? (trimmed.isNotEmpty
-              ? '未能替你拒絕（$trimmed），請直接於電腦端處理（不會自動允許）'
-              : '未能替你拒絕，請直接於電腦端處理（不會自動允許）')
+          ? (isAllowAction
+              ? (trimmed.isNotEmpty
+                  ? '未能替你允許（$trimmed），請直接於電腦端處理'
+                  : '未能替你允許，請直接於電腦端處理')
+              : (trimmed.isNotEmpty
+                  ? '未能替你拒絕（$trimmed），請直接於電腦端處理（不會自動允許）'
+                  : '未能替你拒絕，請直接於電腦端處理（不會自動允許）'))
           : (trimmed.isNotEmpty ? trimmed : '此請求已結束，請於電腦確認'),
     };
   }

@@ -501,7 +501,10 @@ def test_forward_from_inbox_real_orca_json_string_payload_and_sequence_ordering(
         assert ws_req["session_label"] == "Build APK"
         assert ws_req["title"] == "Execute gradle assemble"
         assert ws_req["full_content"] == "Execute gradle assemble"
-        assert ws_req["content_complete"] is False
+        assert ws_req["content_complete"] is True
+        assert ws_req["allowed_actions"] == ["allow", "deny"]
+        assert out_open["content_complete"] is True
+        assert out_open["allowed_actions"] == ["allow", "deny"]
         assert open_only_id not in json.dumps(ws_req)
 
     assert open_only_id in audit_path.read_text(encoding="utf-8")
@@ -1278,3 +1281,147 @@ def test_cli_subprocess_e2e_against_real_local_http_server_zero_token_leak(tmp_p
     finally:
         server.should_exit = True
         server_thread.join(timeout=5.0)
+
+
+def test_bridge_forward_wait_resolve_allow_flow_and_truncated_file_edit_lock(tmp_path):
+    app, client, cfg_path, _, server_token, relay_token = _make_app_and_client(tmp_path)
+    state_file = tmp_path / "audit" / "relay_bridge_state.json"
+    adapter = _make_testclient_http_adapter(client)
+    parser = relay_bridge.build_parser()
+
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "hello", "token": server_token, "protocol_version": "0.9"})
+        assert ws.receive_json()["type"] == "welcome"
+        assert ws.receive_json()["type"] == "agy_usage"
+
+        # 1. Eligible command -> forward exposes content_complete=True & allowed_actions=["allow", "deny"]
+        fwd_args = parser.parse_args(
+            [
+                "forward",
+                "--config",
+                str(cfg_path),
+                "--state-file",
+                str(state_file),
+                "--approval-id",
+                "legacy:antigravity:allow-e2e-1",
+                "--dispatch",
+                "ctx_allow_1",
+                "--title",
+                "Run pytest",
+                "--detail",
+                "pytest -q",
+            ]
+        )
+        code, out_fwd = relay_bridge.cmd_forward(fwd_args, http_request=adapter)
+        assert code == 0
+        assert out_fwd["content_complete"] is True
+        assert out_fwd["allowed_actions"] == ["allow", "deny"]
+        ref = out_fwd["approval_ref"]
+        req_ws = ws.receive_json()
+        sha = req_ws["content_sha256"]
+
+        # Start wait in background thread, then send WS allow
+        wait_box: dict[str, Any] = {}
+
+        def _do_wait():
+            w_args = parser.parse_args(
+                [
+                    "wait",
+                    "--config",
+                    str(cfg_path),
+                    "--state-file",
+                    str(state_file),
+                    "--approval-id",
+                    "legacy:antigravity:allow-e2e-1",
+                    "--poll-timeout",
+                    "5",
+                    "--max-wait",
+                    "10",
+                ]
+            )
+            c, o = relay_bridge.cmd_wait(w_args, http_request=adapter)
+            wait_box["code"] = c
+            wait_box["out"] = o
+
+        t = threading.Thread(target=_do_wait)
+        t.start()
+        time.sleep(0.08)
+
+        ws.send_json(
+            {
+                "type": "approval_decision",
+                "request_id": "req-bridge-allow",
+                "approval_ref": ref,
+                "decision": "allow",
+                "content_sha256": sha,
+                "reason": "Allowed from desk-console",
+            }
+        )
+        assert ws.receive_json()["outcome"] == "allow_requested"
+
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert wait_box["code"] == 0
+        assert wait_box["out"] == {
+            "ok": True,
+            "action": "allow",
+            "approval_ref": ref,
+            "approval_id": "legacy:antigravity:allow-e2e-1",
+            "dispatch_id": "ctx_allow_1",
+            "content_complete": True,
+            "reason": "Allowed from desk-console",
+        }
+
+        # Coordinator runs resolve --outcome allowed
+        res_args = parser.parse_args(
+            [
+                "resolve",
+                "--config",
+                str(cfg_path),
+                "--state-file",
+                str(state_file),
+                "--approval-id",
+                "legacy:antigravity:allow-e2e-1",
+                "--outcome",
+                "allowed",
+                "--message",
+                "Coordinator executed orca approve",
+            ]
+        )
+        r_code, r_out = relay_bridge.cmd_resolve(res_args, http_request=adapter)
+        assert r_code == 0
+        assert r_out["ok"] is True
+        assert r_out["outcome"] == "allowed"
+        assert ws.receive_json()["outcome"] == "allowed"
+
+        # 2. Truncated file_edit diff -> forward reports content_complete=False & allowed_actions=["deny"]
+        fwd_trunc = parser.parse_args(
+            [
+                "forward",
+                "--config",
+                str(cfg_path),
+                "--state-file",
+                str(state_file),
+                "--approval-id",
+                "legacy:antigravity:trunc-diff-2",
+                "--dispatch",
+                "ctx_trunc_2",
+                "--kind",
+                "file_edit",
+                "--title",
+                "Edit huge file",
+                "--detail",
+                "--- a/big.py\n+++ b/big.py\n@@ -1,5 +1,5 @@\n-old\n+new\n\u2026",
+                "--content-complete",
+                "true",
+            ]
+        )
+        code_t, out_t = relay_bridge.cmd_forward(fwd_trunc, http_request=adapter)
+        assert code_t == 0
+        assert out_t["content_complete"] is False
+        assert out_t["allowed_actions"] == ["deny"]
+        assert ws.receive_json()["allowed_actions"] == ["deny"]
+
+    raw_state = state_file.read_text(encoding="utf-8")
+    assert relay_token not in raw_state
+    assert server_token not in raw_state
